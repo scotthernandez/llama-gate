@@ -1,0 +1,29 @@
+# Example LiteLLM Proxy configuration fragment for pairing with llama-gate.
+#
+# When llama-gate saturates past LLAMA_GATE_QUEUE_TIMEOUT, it returns HTTP 429
+# with a dynamic Retry-After header (computed from turn duration EMA and queue
+# depth). Configure LiteLLM to honor Retry-After and avoid blacklisting the
+# local deployment on transient saturation.
+
+model_list:
+  - model_name: local-primary
+    litellm_params:
+      model: openai/local-model
+      api_base: http://127.0.0.1:1234/v1
+      api_key: not-needed
+      timeout: 600
+      num_retries: 4
+
+router_settings:
+  routing_strategy: simple-shuffle
+  # Retry HTTP 429 locally (honoring Retry-After) rather than tripping cooldowns
+  retry_policy:
+    RateLimitErrorRetries: 4
+    TimeoutErrorRetries: 1
+    InternalServerErrorRetries: 1
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 1000
+  # Optional: fail over to a secondary/cloud model ONLY when local server is down (502/503/connection error),
+  # or leave fallbacks empty to propagate 429 backpressure directly to callers.
+  # fallbacks:
+  #   - local-primary: ["cloud-backup"]

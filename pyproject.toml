@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llama-gate"
+version = "0.1.0"
+description = "Token-budget dynamic admission controller and reverse proxy for llama.cpp (llama-server)"
+readme = "README.md"
+authors = [{ name = "Scott Hernandez", email = "skot@scotthernandez.com" }]
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = [
+    "llama-cpp",
+    "llama-server",
+    "reverse-proxy",
+    "admission-control",
+    "llm",
+    "kv-cache",
+    "prometheus",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/scotthernandez/llama-gate"
+Repository = "https://github.com/scotthernandez/llama-gate"
+Issues = "https://github.com/scotthernandez/llama-gate/issues"
+
+[project.scripts]
+llama-gate = "llama_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

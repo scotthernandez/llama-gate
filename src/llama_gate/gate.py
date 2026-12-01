@@ -1,0 +1,354 @@
+"""Slot-aware dynamic admission controller with FIFO anti-starvation and watchdog recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
+
+from .config import GateConfig
+
+logger = logging.getLogger("llama-gate")
+
+
+class SlotsClient(Protocol):
+    """Minimal async HTTP client interface needed for upstream /slots inspection."""
+
+    async def get(self, url: str, *, timeout: float | None = None) -> Any: ...
+
+
+class DynamicAdmissionGate:
+    """Token-budget admission gate isolating deep prompts from concurrent small prompts.
+
+    - Small requests (``tokens < deep_threshold``) may run concurrently up to
+      ``max_parallel_small`` slots, provided no deep request is running or queued ahead.
+    - Deep requests (``tokens >= deep_threshold``) acquire solitary exclusive access
+      once they reach the head of the waiting queue and all active slots drain.
+    """
+
+    def __init__(
+        self,
+        deep_threshold: int = 50_000,
+        max_parallel_small: int = 2,
+        watchdog_ttl: float = 300.0,
+        queue_timeout: float = 20.0,
+        *,
+        deep_threshold_explicit: bool = False,
+        max_small_explicit: bool = False,
+        deep_threshold_ratio: float = 0.38,
+        retry_after_min: float = 5.0,
+        retry_after_max: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.deep_threshold = deep_threshold
+        self.max_parallel_small = max_parallel_small
+        self.watchdog_ttl = watchdog_ttl
+        self.queue_timeout = queue_timeout
+        self.deep_threshold_explicit = deep_threshold_explicit
+        self.max_small_explicit = max_small_explicit
+        self.deep_threshold_ratio = deep_threshold_ratio
+        self.retry_after_min = retry_after_min
+        self.retry_after_max = retry_after_max
+        self._clock = clock
+
+        self.active_small: int = 0
+        self.active_deep: int = 0
+        self.waiting_queue: list[tuple[str, bool, float]] = []
+        self.in_flight: dict[str, tuple[bool, float]] = {}
+        self._cond: asyncio.Condition | None = None
+        self.turn_duration_ema: float = 10.0
+
+        self.metrics_requests_total: dict[str, int] = {"small": 0, "deep": 0}
+        self.metrics_reclaimed_total: int = 0
+        self.metrics_timeouts_total: int = 0
+        self.metrics_reconciliations_total: int = 0
+        self._discovered_once: bool = False
+
+    @classmethod
+    def from_config(
+        cls,
+        config: GateConfig,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> DynamicAdmissionGate:
+        """Instantiate a DynamicAdmissionGate from a validated GateConfig."""
+        return cls(
+            deep_threshold=config.deep_threshold,
+            max_parallel_small=config.max_parallel_small,
+            watchdog_ttl=config.watchdog_ttl,
+            queue_timeout=config.queue_timeout,
+            deep_threshold_explicit=config.deep_threshold_explicit,
+            max_small_explicit=config.max_small_explicit,
+            deep_threshold_ratio=config.deep_threshold_ratio,
+            retry_after_min=config.retry_after_min,
+            retry_after_max=config.retry_after_max,
+            clock=clock,
+        )
+
+    def get_cond(self) -> asyncio.Condition:
+        """Lazily create the asyncio Condition within the active event loop."""
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    def _reclaim_stale_leases_locked(self) -> int:
+        now = self._clock()
+        stale = [
+            cid
+            for cid, (_, lease_t) in self.in_flight.items()
+            if now - lease_t > self.watchdog_ttl
+        ]
+        for cid in stale:
+            was_deep, _ = self.in_flight.pop(cid)
+            if was_deep:
+                self.active_deep = max(0, self.active_deep - 1)
+            else:
+                self.active_small = max(0, self.active_small - 1)
+            self.metrics_reclaimed_total += 1
+            logger.warning("Watchdog reclaimed stale lease %s (was_deep=%s)", cid, was_deep)
+        return len(stale)
+
+    def reclaim_stale_leases(self) -> int:
+        """Forcibly reclaim any in-flight lease older than ``watchdog_ttl``."""
+        return self._reclaim_stale_leases_locked()
+
+    async def discover_upstream(self, client: SlotsClient) -> bool:
+        """Auto-discover slot count and context size from upstream ``/slots``."""
+        try:
+            resp = await client.get("/slots", timeout=3.0)
+            if resp.status_code != 200:
+                return False
+            slots = resp.json()
+            if not isinstance(slots, list) or len(slots) == 0:
+                return False
+
+            total_slots = len(slots)
+            first_slot = slots[0]
+            raw_n_ctx = first_slot.get("n_ctx", 131072) if isinstance(first_slot, Mapping) else 131072
+            n_ctx = raw_n_ctx if isinstance(raw_n_ctx, int) and raw_n_ctx > 0 else 131072
+
+            cond = self.get_cond()
+            async with cond:
+                prev_slots = self.max_parallel_small
+                prev_threshold = self.deep_threshold
+
+                if not self.max_small_explicit:
+                    self.max_parallel_small = total_slots
+                if not self.deep_threshold_explicit:
+                    self.deep_threshold = max(1, int(n_ctx * self.deep_threshold_ratio))
+
+                changed = (
+                    self.max_parallel_small != prev_slots
+                    or self.deep_threshold != prev_threshold
+                )
+                if changed:
+                    cond.notify_all()
+
+                if not self._discovered_once or changed:
+                    logger.info(
+                        "Discovered upstream llama-server topology: slots=%d, n_ctx=%d, "
+                        "max_parallel_small=%d, deep_threshold=%d",
+                        total_slots,
+                        n_ctx,
+                        self.max_parallel_small,
+                        self.deep_threshold,
+                    )
+                else:
+                    logger.debug(
+                        "Refreshed upstream topology (unchanged): slots=%d, n_ctx=%d, "
+                        "max_parallel_small=%d, deep_threshold=%d",
+                        total_slots,
+                        n_ctx,
+                        self.max_parallel_small,
+                        self.deep_threshold,
+                    )
+                self._discovered_once = True
+            return True
+        except Exception as exc:
+            logger.warning("Could not auto-discover upstream specs (using current settings): %s", exc)
+            return False
+
+    async def reconcile_active_slots(self, client: SlotsClient) -> bool:
+        """Reclaim expired leases and cross-check counters against physical ``/slots``."""
+        cond = self.get_cond()
+        async with cond:
+            if self._reclaim_stale_leases_locked() > 0:
+                cond.notify_all()
+
+        try:
+            resp = await client.get("/slots", timeout=2.0)
+            if resp.status_code != 200:
+                return False
+            slots = resp.json()
+            if not isinstance(slots, list):
+                return False
+
+            upstream_active = sum(
+                1 for slot in slots if isinstance(slot, Mapping) and slot.get("is_processing", False)
+            )
+            async with cond:
+                if self._reclaim_stale_leases_locked() > 0:
+                    cond.notify_all()
+                if (
+                    upstream_active == 0
+                    and len(self.in_flight) == 0
+                    and (self.active_small > 0 or self.active_deep > 0)
+                ):
+                    logger.warning(
+                        "Reconciled out-of-sync gate state with physical /slots: small=%d->0, deep=%d->0",
+                        self.active_small,
+                        self.active_deep,
+                    )
+                    self.active_small = 0
+                    self.active_deep = 0
+                    self.metrics_reconciliations_total += 1
+                    cond.notify_all()
+                    return True
+            return False
+        except Exception as exc:
+            logger.debug("Upstream /slots reconciliation probe failed: %s", exc)
+            return False
+
+    async def acquire(
+        self,
+        call_id: str,
+        tokens: int,
+        timeout: float | None = None,
+    ) -> bool:
+        """Acquire slot admission according to token-length isolation and FIFO ordering."""
+        effective_timeout = self.queue_timeout if timeout is None else timeout
+        cond = self.get_cond()
+        is_deep = tokens >= self.deep_threshold
+
+        async with cond:
+            if call_id in self.in_flight or any(cid == call_id for cid, _, _ in self.waiting_queue):
+                raise ValueError(f"Duplicate call_id in gate: {call_id}")
+
+            if self._reclaim_stale_leases_locked() > 0:
+                cond.notify_all()
+
+            now = self._clock()
+            self.waiting_queue.append((call_id, is_deep, now))
+            start_t = now
+
+            if is_deep:
+                self.metrics_requests_total["deep"] += 1
+            else:
+                self.metrics_requests_total["small"] += 1
+
+            try:
+                while True:
+                    self._reclaim_stale_leases_locked()
+                    idx = next(
+                        (i for i, (cid, _, _) in enumerate(self.waiting_queue) if cid == call_id),
+                        None,
+                    )
+                    if idx is None:
+                        raise RuntimeError(f"call_id {call_id} unexpectedly dropped from waiting_queue")
+
+                    can_run = False
+                    if is_deep:
+                        if idx == 0 and self.active_deep == 0 and self.active_small == 0:
+                            can_run = True
+                    else:
+                        has_deep_ahead = any(d for _, d, _ in self.waiting_queue[:idx])
+                        if (
+                            self.active_deep == 0
+                            and self.active_small < self.max_parallel_small
+                            and not has_deep_ahead
+                        ):
+                            can_run = True
+
+                    if can_run:
+                        self.waiting_queue.pop(idx)
+                        if is_deep:
+                            self.active_deep += 1
+                        else:
+                            self.active_small += 1
+                        self.in_flight[call_id] = (is_deep, self._clock())
+                        cond.notify_all()
+                        logger.info(
+                            "Admitted %s (deep=%s, tokens=%d) | Active: small=%d, deep=%d | Queue: %d",
+                            call_id,
+                            is_deep,
+                            tokens,
+                            self.active_small,
+                            self.active_deep,
+                            len(self.waiting_queue),
+                        )
+                        return is_deep
+
+                    elapsed = self._clock() - start_t
+                    remaining = effective_timeout - elapsed
+                    if remaining <= 0:
+                        self.metrics_timeouts_total += 1
+                        raise asyncio.TimeoutError(
+                            f"Admission queue timeout after {elapsed:.1f}s "
+                            f"(tokens={tokens}, deep={is_deep})"
+                        )
+
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=min(remaining, 1.0))
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+            finally:
+                self.waiting_queue = [
+                    (cid, d, t) for (cid, d, t) in self.waiting_queue if cid != call_id
+                ]
+                cond.notify_all()
+
+    async def release(self, call_id: str) -> bool:
+        """Idempotently release an active slot lease and wake queued waiters."""
+        cond = self.get_cond()
+        async with cond:
+            if call_id not in self.in_flight:
+                return False
+
+            is_deep, lease_t = self.in_flight.pop(call_id)
+            duration = max(0.5, self._clock() - lease_t)
+            self.turn_duration_ema = 0.85 * self.turn_duration_ema + 0.15 * duration
+            if is_deep:
+                self.active_deep = max(0, self.active_deep - 1)
+            else:
+                self.active_small = max(0, self.active_small - 1)
+
+            logger.info(
+                "Released %s (deep=%s, dur=%.1fs, ema=%.1fs) | Active: small=%d, deep=%d | Queue: %d",
+                call_id,
+                is_deep,
+                duration,
+                self.turn_duration_ema,
+                self.active_small,
+                self.active_deep,
+                len(self.waiting_queue),
+            )
+            cond.notify_all()
+            return True
+
+    def calculate_dynamic_retry_after(self) -> float:
+        """Estimate seconds until a slot clears based on active leases and queue depth."""
+        if not self.in_flight:
+            return self.retry_after_min
+
+        now = self._clock()
+        remaining_estimates = [
+            max(2.0, self.turn_duration_ema - (now - lease_t))
+            for _, lease_t in self.in_flight.values()
+        ]
+        next_slot_free = min(remaining_estimates)
+        queue_depth = len(self.waiting_queue)
+        slots = max(1, self.max_parallel_small)
+        estimated_wait = next_slot_free + (queue_depth / slots) * self.turn_duration_ema
+        return max(self.retry_after_min, min(self.retry_after_max, estimated_wait))
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a point-in-time dictionary of gate occupancy and thresholds."""
+        return {
+            "active_small": self.active_small,
+            "active_deep": self.active_deep,
+            "waiting_queue_depth": len(self.waiting_queue),
+            "deep_threshold": self.deep_threshold,
+            "max_parallel_small": self.max_parallel_small,
+        }

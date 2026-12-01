@@ -1,0 +1,32 @@
+[Unit]
+Description=Llama Gate Dynamic Admission Controller & Reverse Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llama-gate
+Group=llama-gate
+WorkingDirectory=/opt/llama-gate
+EnvironmentFile=-/etc/default/llama-gate
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/llama-gate/venv/bin/llama-gate
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+
+# Hardening & Sandbox
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
