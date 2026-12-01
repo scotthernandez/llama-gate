@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .config import GateConfig
+from .config import DEFAULT_GATED_PATHS, GateConfig
 from .gate import DynamicAdmissionGate
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_gate_metrics
 from .tokens import estimate_prompt_tokens
@@ -38,13 +38,7 @@ HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-GATED_COMPLETION_PATHS: tuple[str, ...] = (
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/completion",
-    "/v1/messages",
-    "/v1/responses",
-)
+GATED_COMPLETION_PATHS: tuple[str, ...] = DEFAULT_GATED_PATHS
 
 
 def filter_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
@@ -144,7 +138,10 @@ def create_app(
             )
             client = httpx.AsyncClient(
                 base_url=resolved_config.upstream_url,
-                timeout=httpx.Timeout(None, connect=resolved_config.connect_timeout),
+                timeout=httpx.Timeout(
+                    resolved_config.read_timeout,
+                    connect=resolved_config.connect_timeout,
+                ),
                 limits=limits,
             )
             app.state.http_client = client
@@ -156,7 +153,17 @@ def create_app(
             resolved_config.port,
             resolved_config.upstream_url,
         )
-        await resolved_gate.discover_upstream(client)
+        discovered = await resolved_gate.discover_upstream(client)
+        if not discovered:
+            overrides = resolved_gate.active_overrides()
+            if overrides:
+                pinned = ", ".join(
+                    f"{name}={info['configured']}" for name, info in overrides.items()
+                )
+                logger.info(
+                    "Startup upstream /slots discovery unavailable; active explicit overrides pending comparison: %s",
+                    pinned,
+                )
 
         reconcile_task: asyncio.Task[None] | None = None
         if resolved_config.reconcile_interval > 0:
@@ -187,17 +194,38 @@ def create_app(
     app.state.gate = resolved_gate
     app.state.http_client = http_client
     app.state.owns_http_client = http_client is None
+    app.state.last_health_state = None
+
+    def _record_health_state(state: str, detail: str = "") -> None:
+        prev_state: str | None = app.state.last_health_state
+        app.state.last_health_state = state
+        if state != "ok":
+            if state != prev_state:
+                logger.warning(
+                    "Upstream /health transitioned %s -> %s%s",
+                    prev_state or "unknown",
+                    state,
+                    f" ({detail})" if detail else "",
+                )
+            else:
+                logger.debug("Health probe %s%s", state, f" ({detail})" if detail else "")
+        elif prev_state is not None and prev_state != "ok":
+            logger.info("Upstream /health recovered (%s -> ok)", prev_state)
+        else:
+            logger.debug("Health probe ok")
 
     @app.get("/health")
     async def health_check(request: Request) -> Response:
         """Active health probe for load balancers. Fails fast if upstream is down."""
         client: httpx.AsyncClient | None = request.app.state.http_client
         active_gate: DynamicAdmissionGate = request.app.state.gate
+        cfg: GateConfig = request.app.state.config
         if client is None:
             return JSONResponse(status_code=503, content={"status": "starting"})
         try:
-            resp = await client.get("/health", timeout=2.0)
+            resp = await client.get("/health", timeout=cfg.probe_timeout)
             if resp.status_code == 200:
+                _record_health_state("ok")
                 return JSONResponse(
                     status_code=200,
                     content={
@@ -206,11 +234,13 @@ def create_app(
                         "upstream": "healthy",
                     },
                 )
+            _record_health_state(f"upstream_unhealthy:{resp.status_code}")
             return JSONResponse(
                 status_code=503,
                 content={"status": "upstream_unhealthy", "upstream_status": resp.status_code},
             )
         except Exception as exc:
+            _record_health_state("upstream_error", str(exc))
             return JSONResponse(
                 status_code=503,
                 content={"status": "upstream_error", "error": str(exc)},
@@ -221,10 +251,11 @@ def create_app(
         """Serve upstream Prometheus metrics merged with llama-gate admission metrics."""
         client: httpx.AsyncClient | None = request.app.state.http_client
         active_gate: DynamicAdmissionGate = request.app.state.gate
+        cfg: GateConfig = request.app.state.config
         upstream_metrics = ""
         if client is not None:
             try:
-                resp = await client.get("/metrics", timeout=2.0)
+                resp = await client.get("/metrics", timeout=cfg.probe_timeout)
                 if resp.status_code == 200:
                     upstream_metrics = resp.text
             except Exception as exc:
@@ -237,10 +268,11 @@ def create_app(
     async def get_slots(request: Request) -> Response:
         """Transparent passthrough for upstream ``/slots`` inspection endpoint."""
         client: httpx.AsyncClient | None = request.app.state.http_client
+        cfg: GateConfig = request.app.state.config
         if client is None:
             return Response(status_code=503, content=b"[]", media_type="application/json")
         try:
-            resp = await client.get("/slots", timeout=2.0)
+            resp = await client.get("/slots", timeout=cfg.probe_timeout)
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
@@ -353,7 +385,7 @@ def create_app(
         finally:
             await active_gate.release(call_id)
 
-    for completion_path in GATED_COMPLETION_PATHS:
+    for completion_path in resolved_config.gated_paths:
         app.add_api_route(completion_path, handle_completions, methods=["POST"])
 
     @app.api_route(

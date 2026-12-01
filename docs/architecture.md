@@ -6,7 +6,7 @@
 
 ## 1. Admission State Machine
 
-Incoming inference requests on gated endpoints (`/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, `/v1/responses`) are classified by `estimate_prompt_tokens()`:
+Incoming inference requests on configured gated endpoints (`LLAMA_GATE_GATED_PATHS`, defaulting to `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses`) are classified by `estimate_prompt_tokens()`:
 
 - **Small request (`tokens < deep_threshold`):**
   Can be admitted immediately if:
@@ -75,21 +75,21 @@ Streaming proxies commonly leak concurrency permits if a response generator is w
 
 Rather than blocking HTTP clients indefinitely in a long queue (which causes gateway timeouts and blind client retries), `llama-gate` bounds queue waiting to `queue_timeout` (default `20.0s`).
 
-Every completed slot release updates an exponential moving average of turn duration using `time.monotonic()`:
+Every completed slot release updates an exponential moving average of turn duration using `time.monotonic()` (all parameters configurable via `LLAMA_GATE_EMA_*` and `LLAMA_GATE_RETRY_AFTER_*`):
 
 ```text
-EMA_turn = 0.85 * EMA_turn + 0.15 * max(0.5, duration)
+EMA_turn = (1 - ema_alpha) * EMA_turn + ema_alpha * max(ema_min_duration, duration)
 ```
 
 When a queued request times out, `llama-gate` returns `HTTP 429 Too Many Requests` with a clamped integer `Retry-After` header:
 
 ```text
-next_slot_free = min(max(2.0, EMA_turn - elapsed) for active leases)
+next_slot_free = min(max(retry_after_min_remaining, EMA_turn - elapsed) for active leases)
 estimated_wait = next_slot_free + (queue_depth / max(1, max_parallel_small)) * EMA_turn
 Retry-After    = clamp(estimated_wait, retry_after_min, retry_after_max)
 ```
 
-By default, `Retry-After` is clamped to `[5, 60]` seconds.
+By default, `ema_seed=10.0`, `ema_alpha=0.15`, `ema_min_duration=0.5`, `retry_after_min_remaining=2.0`, and `Retry-After` is clamped to `[5, 60]` seconds.
 
 ---
 
@@ -98,9 +98,10 @@ By default, `Retry-After` is clamped to `[5, 60]` seconds.
 Two complementary safety nets protect against unexpected anomalies:
 
 1. **Watchdog TTL (`watchdog_ttl`, default `300s`):** On every `acquire()` and every periodic reconciliation tick, leases whose monotonic age exceeds `watchdog_ttl` are reclaimed and counted in `llama_gate_reclaimed_leases_total`.
-2. **Background Discovery & Ground-Truth Reconciliation (`reconcile_interval`, default `15s`):**
+2. **Background Discovery, Override Auditing & Ground-Truth Reconciliation (`reconcile_interval`, default `15s`):**
    - Queries upstream `GET /slots`.
    - Updates `max_parallel_small` (unless `LLAMA_GATE_MAX_SMALL` / `--max-small` was explicitly set) and `deep_threshold` (`int(n_ctx * deep_threshold_ratio)` unless `LLAMA_GATE_DEEP_THRESHOLD` / `--deep-threshold` was explicitly set), waking queued waiters if capacity increased.
+   - Records discovered topology and audits active explicit overrides against `/slots` at startup, on upstream topology changes, and once per `override_log_interval` (default `86400s` / daily) so accidental configuration drift stands out clearly in logs and `/health`.
    - If physical `/slots` reports zero slots processing (`is_processing == False`) and `in_flight` is empty while counters remain non-zero, resets counters to `0`, increments `llama_gate_reconciliations_total`, and wakes waiters.
 
 ---

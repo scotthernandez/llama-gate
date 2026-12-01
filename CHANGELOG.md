@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Token-budget `DynamicAdmissionGate` isolating deep prompts (`>= deep_threshold`) for solitary exclusive execution while allowing concurrent small requests up to `max_parallel_small`.
 - FIFO queue anti-starvation so waiting deep requests cannot be starved by continuous small-request traffic.
 - Automatic upstream `/slots` discovery (`n_ctx` and slot count) and periodic ground-truth reconciliation loop with monotonic clock watchdog TTL lease reclamation.
-- FastAPI reverse proxy supporting `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses` with SSE streaming passthrough, client disconnect abort handling, upstream error status propagation, and `HTTP 429` backpressure with EMA-based `Retry-After`.
-- `/health`, `/slots`, and merged `/metrics` Prometheus exposition endpoints.
+- FastAPI reverse proxy supporting configurable gated paths (defaulting to `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses`) with SSE streaming passthrough, client disconnect abort handling, upstream error status propagation, and `HTTP 429` backpressure with configurable EMA-based `Retry-After`.
+- `/health`, `/slots`, and merged `/metrics` Prometheus exposition endpoints, plus quiet health-check logging (`httpx`/`httpcore` at `WARNING`, `uvicorn.access` `/health 200` filter, and transition-only `/health` logs).
+- Startup, topology-change, and daily periodic auditing comparing explicit `max_parallel_small` / `deep_threshold` overrides against upstream `/slots` discovered values (surfaced in logs and `/health`).
 - Sanitized deployment configurations for systemd, HAProxy, Docker / Docker Compose, and LiteLLM Router, plus full architecture and operations documentation.

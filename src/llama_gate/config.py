@@ -9,6 +9,18 @@ from urllib.parse import urlparse
 
 VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"})
 
+DEFAULT_GATED_PATHS: tuple[str, ...] = (
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/completion",
+    "/v1/messages",
+    "/v1/responses",
+)
+RESERVED_PATHS: frozenset[str] = frozenset({"/health", "/metrics", "/slots"})
+
+_TRUE_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "no", "off"})
+
 
 def _parse_int(environ: Mapping[str, str], key: str, default: int) -> tuple[int, bool]:
     if key not in environ:
@@ -28,6 +40,37 @@ def _parse_float(environ: Mapping[str, str], key: str, default: float) -> tuple[
         return float(raw), True
     except ValueError as exc:
         raise ValueError(f"Invalid float value for {key}: {environ[key]!r}") from exc
+
+
+def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
+    if key not in environ:
+        return default
+    raw = environ[key].strip().lower()
+    if raw in _TRUE_BOOL_VALUES:
+        return True
+    if raw in _FALSE_BOOL_VALUES:
+        return False
+    raise ValueError(f"Invalid boolean value for {key}: {environ[key]!r}")
+
+
+def parse_optional_float(raw: str, *, key: str = "value") -> float | None:
+    """Parse a float where empty, 'none', 'null', or '0' represents unbounded (None)."""
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "null"}:
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid float value for {key}: {raw!r}") from exc
+    if parsed == 0.0:
+        return None
+    return parsed
+
+
+def parse_gated_paths(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated list of URL paths, preserving order without duplicates."""
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    return tuple(dict.fromkeys(parts))
 
 
 @dataclass
@@ -52,6 +95,19 @@ class GateConfig:
     log_level: str = "INFO"
     max_connections: int = 128
     max_keepalive_connections: int = 64
+    gated_paths: tuple[str, ...] = DEFAULT_GATED_PATHS
+    ema_seed: float = 10.0
+    ema_alpha: float = 0.15
+    ema_min_duration: float = 0.5
+    retry_after_min_remaining: float = 2.0
+    probe_timeout: float = 2.0
+    discovery_timeout: float = 3.0
+    read_timeout: float | None = None
+    default_n_ctx: int = 131_072
+    queue_poll_interval: float = 1.0
+    override_log_interval: float = 86_400.0
+    http_log_level: str = "WARNING"
+    log_health_checks: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -97,12 +153,26 @@ class GateConfig:
         if self.connect_timeout <= 0:
             raise ValueError(f"connect_timeout must be > 0, got {self.connect_timeout}")
 
+        if self.read_timeout is not None and self.read_timeout <= 0:
+            raise ValueError(f"read_timeout must be > 0 or None, got {self.read_timeout}")
+
+        if self.probe_timeout <= 0:
+            raise ValueError(f"probe_timeout must be > 0, got {self.probe_timeout}")
+
+        if self.discovery_timeout <= 0:
+            raise ValueError(f"discovery_timeout must be > 0, got {self.discovery_timeout}")
+
         if self.retry_after_min <= 0:
             raise ValueError(f"retry_after_min must be > 0, got {self.retry_after_min}")
 
         if self.retry_after_max < self.retry_after_min:
             raise ValueError(
                 f"retry_after_max ({self.retry_after_max}) must be >= retry_after_min ({self.retry_after_min})"
+            )
+
+        if self.retry_after_min_remaining < 0:
+            raise ValueError(
+                f"retry_after_min_remaining must be >= 0, got {self.retry_after_min_remaining}"
             )
 
         if self.chars_per_token <= 0:
@@ -116,12 +186,50 @@ class GateConfig:
                 f"max_keepalive_connections must be >= 0, got {self.max_keepalive_connections}"
             )
 
+        self.gated_paths = tuple(dict.fromkeys(self.gated_paths))
+        if not self.gated_paths:
+            raise ValueError("gated_paths must contain at least one path")
+        for path in self.gated_paths:
+            if not path.startswith("/") or any(ch.isspace() for ch in path):
+                raise ValueError(
+                    f"gated_paths entries must start with '/' and contain no whitespace, got {path!r}"
+                )
+            if path in RESERVED_PATHS:
+                raise ValueError(f"gated_paths cannot include reserved endpoint {path!r}")
+
+        if self.ema_seed <= 0:
+            raise ValueError(f"ema_seed must be > 0, got {self.ema_seed}")
+
+        if not (0.0 < self.ema_alpha <= 1.0):
+            raise ValueError(f"ema_alpha must be in (0.0, 1.0], got {self.ema_alpha}")
+
+        if self.ema_min_duration <= 0:
+            raise ValueError(f"ema_min_duration must be > 0, got {self.ema_min_duration}")
+
+        if self.default_n_ctx <= 0:
+            raise ValueError(f"default_n_ctx must be > 0, got {self.default_n_ctx}")
+
+        if self.queue_poll_interval <= 0:
+            raise ValueError(f"queue_poll_interval must be > 0, got {self.queue_poll_interval}")
+
+        if self.override_log_interval < 0:
+            raise ValueError(
+                f"override_log_interval must be >= 0 (0 disables periodic reminders), got {self.override_log_interval}"
+            )
+
         normalized_level = self.log_level.strip().upper()
         if normalized_level not in VALID_LOG_LEVELS:
             raise ValueError(
                 f"log_level must be one of {sorted(VALID_LOG_LEVELS)}, got {self.log_level!r}"
             )
         self.log_level = normalized_level
+
+        normalized_http_level = self.http_log_level.strip().upper()
+        if normalized_http_level not in VALID_LOG_LEVELS:
+            raise ValueError(
+                f"http_log_level must be one of {sorted(VALID_LOG_LEVELS)}, got {self.http_log_level!r}"
+            )
+        self.http_log_level = normalized_http_level
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> GateConfig:
@@ -146,13 +254,44 @@ class GateConfig:
             env, "LLAMA_GATE_RECONCILE_INTERVAL", cls.reconcile_interval
         )
         connect_timeout, _ = _parse_float(env, "LLAMA_GATE_CONNECT_TIMEOUT", cls.connect_timeout)
+        read_timeout = (
+            parse_optional_float(env["LLAMA_GATE_READ_TIMEOUT"], key="LLAMA_GATE_READ_TIMEOUT")
+            if "LLAMA_GATE_READ_TIMEOUT" in env
+            else cls.read_timeout
+        )
+        probe_timeout, _ = _parse_float(env, "LLAMA_GATE_PROBE_TIMEOUT", cls.probe_timeout)
+        discovery_timeout, _ = _parse_float(
+            env, "LLAMA_GATE_DISCOVERY_TIMEOUT", cls.discovery_timeout
+        )
         retry_after_min, _ = _parse_float(env, "LLAMA_GATE_RETRY_AFTER_MIN", cls.retry_after_min)
         retry_after_max, _ = _parse_float(env, "LLAMA_GATE_RETRY_AFTER_MAX", cls.retry_after_max)
+        retry_after_min_remaining, _ = _parse_float(
+            env, "LLAMA_GATE_RETRY_AFTER_MIN_REMAINING", cls.retry_after_min_remaining
+        )
         chars_per_token, _ = _parse_float(env, "LLAMA_GATE_CHARS_PER_TOKEN", cls.chars_per_token)
         log_level = env.get("LLAMA_GATE_LOG_LEVEL", cls.log_level)
+        http_log_level = env.get("LLAMA_GATE_HTTP_LOG_LEVEL", cls.http_log_level)
+        log_health_checks = _parse_bool(env, "LLAMA_GATE_LOG_HEALTH_CHECKS", cls.log_health_checks)
         max_connections, _ = _parse_int(env, "LLAMA_GATE_MAX_CONNECTIONS", cls.max_connections)
         max_keepalive_connections, _ = _parse_int(
             env, "LLAMA_GATE_MAX_KEEPALIVE_CONNECTIONS", cls.max_keepalive_connections
+        )
+        gated_paths = (
+            parse_gated_paths(env["LLAMA_GATE_GATED_PATHS"])
+            if "LLAMA_GATE_GATED_PATHS" in env
+            else cls.gated_paths
+        )
+        ema_seed, _ = _parse_float(env, "LLAMA_GATE_EMA_SEED", cls.ema_seed)
+        ema_alpha, _ = _parse_float(env, "LLAMA_GATE_EMA_ALPHA", cls.ema_alpha)
+        ema_min_duration, _ = _parse_float(
+            env, "LLAMA_GATE_EMA_MIN_DURATION", cls.ema_min_duration
+        )
+        default_n_ctx, _ = _parse_int(env, "LLAMA_GATE_DEFAULT_N_CTX", cls.default_n_ctx)
+        queue_poll_interval, _ = _parse_float(
+            env, "LLAMA_GATE_QUEUE_POLL_INTERVAL", cls.queue_poll_interval
+        )
+        override_log_interval, _ = _parse_float(
+            env, "LLAMA_GATE_OVERRIDE_LOG_INTERVAL", cls.override_log_interval
         )
 
         return cls(
@@ -168,10 +307,23 @@ class GateConfig:
             watchdog_ttl=watchdog_ttl,
             reconcile_interval=reconcile_interval,
             connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            probe_timeout=probe_timeout,
+            discovery_timeout=discovery_timeout,
             retry_after_min=retry_after_min,
             retry_after_max=retry_after_max,
+            retry_after_min_remaining=retry_after_min_remaining,
             chars_per_token=chars_per_token,
             log_level=log_level,
+            http_log_level=http_log_level,
+            log_health_checks=log_health_checks,
             max_connections=max_connections,
             max_keepalive_connections=max_keepalive_connections,
+            gated_paths=gated_paths,
+            ema_seed=ema_seed,
+            ema_alpha=ema_alpha,
+            ema_min_duration=ema_min_duration,
+            default_n_ctx=default_n_ctx,
+            queue_poll_interval=queue_poll_interval,
+            override_log_interval=override_log_interval,
         )

@@ -344,6 +344,111 @@ class TestDynamicAdmissionGate(unittest.IsolatedAsyncioTestCase):
         gate.turn_duration_ema = 100.0
         self.assertEqual(gate.calculate_dynamic_retry_after(), 60.0)
 
+    async def test_custom_ema_and_min_remaining_tunables(self) -> None:
+        clock = FakeClock(initial=100.0)
+        gate = DynamicAdmissionGate(
+            max_parallel_small=1,
+            retry_after_min=1.0,
+            retry_after_max=60.0,
+            retry_after_min_remaining=4.0,
+            ema_seed=20.0,
+            ema_alpha=0.5,
+            ema_min_duration=2.0,
+            clock=clock,
+        )
+        self.assertEqual(gate.turn_duration_ema, 20.0)
+
+        await gate.acquire("req_short", tokens=100)
+        clock.advance(0.1)  # Clamped to ema_min_duration=2.0
+        await gate.release("req_short")
+        # 0.5 * 20.0 + 0.5 * 2.0 = 11.0
+        self.assertAlmostEqual(gate.turn_duration_ema, 11.0, places=6)
+
+        await gate.acquire("req_active", tokens=100)
+        clock.advance(10.0)
+        # rem = max(retry_after_min_remaining=4.0, 11.0 - 10.0) = 4.0
+        self.assertAlmostEqual(gate.calculate_dynamic_retry_after(), 4.0, places=6)
+        await gate.release("req_active")
+
+    async def test_discovery_override_audit_startup_daily_and_change(self) -> None:
+        clock = FakeClock(initial=10_000.0)
+        gate = DynamicAdmissionGate(
+            deep_threshold=70_000,
+            max_parallel_small=2,
+            deep_threshold_explicit=True,
+            max_small_explicit=True,
+            override_log_interval=86_400.0,
+            clock=clock,
+        )
+        self.assertIsNone(gate.snapshot()["discovered"])
+        self.assertEqual(
+            gate.snapshot()["overrides"],
+            {
+                "max_parallel_small": {"configured": 2, "discovered": None, "differs": False},
+                "deep_threshold": {"configured": 70_000, "discovered": None, "differs": False},
+            },
+        )
+
+        slots_4 = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(4)]
+        client = MockSlotsClient(slots_4)
+
+        with self.assertLogs("llama-gate", level="INFO") as startup_logs:
+            await gate.discover_upstream(client)
+
+        joined_startup = "\n".join(startup_logs.output)
+        self.assertIn("WARNING", joined_startup)
+        self.assertIn("max_parallel_small=2 (override) differs from upstream /slots discovered value=4", joined_startup)
+        self.assertIn("deep_threshold=70000 (override) differs from auto-discovered value=49807", joined_startup)
+
+        snap = gate.snapshot()
+        self.assertEqual(snap["discovered"], {"slots": 4, "n_ctx": 131_072, "deep_threshold": 49_807})
+        self.assertTrue(snap["overrides"]["max_parallel_small"]["differs"])
+        self.assertTrue(snap["overrides"]["deep_threshold"]["differs"])
+
+        # Repeat 15s later: unchanged topology and before 24h -> completely silent at INFO
+        clock.advance(15.0)
+        with self.assertNoLogs("llama-gate", level="INFO"):
+            await gate.discover_upstream(client)
+
+        # Advance past 24h -> periodic daily override audit reminder fires
+        clock.advance(86_400.0)
+        with self.assertLogs("llama-gate", level="INFO") as daily_logs:
+            await gate.discover_upstream(client)
+        joined_daily = "\n".join(daily_logs.output)
+        self.assertIn("Periodic override audit: max_parallel_small=2", joined_daily)
+        self.assertIn("Periodic override audit: deep_threshold=70000", joined_daily)
+
+        # Topology change (4 -> 6 slots) immediately logs updated override mismatch
+        client.slots_data = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(6)]
+        with self.assertLogs("llama-gate", level="INFO") as change_logs:
+            await gate.discover_upstream(client)
+        self.assertIn("discovered value=6", "\n".join(change_logs.output))
+
+    async def test_discovery_override_matching_and_disabled_daily_audit(self) -> None:
+        clock = FakeClock(initial=20_000.0)
+        gate = DynamicAdmissionGate(
+            deep_threshold=49_807,
+            max_parallel_small=2,
+            deep_threshold_explicit=True,
+            max_small_explicit=True,
+            override_log_interval=0.0,
+            clock=clock,
+        )
+        slots_2 = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(2)]
+        client = MockSlotsClient(slots_2)
+
+        with self.assertLogs("llama-gate", level="INFO") as logs:
+            await gate.discover_upstream(client)
+        joined = "\n".join(logs.output)
+        self.assertNotIn("WARNING", joined)
+        self.assertIn("matches upstream /slots discovered value=2", joined)
+        self.assertIn("matches auto-discovered value=49807", joined)
+
+        # Even after 48 hours, interval=0 disables periodic reminders
+        clock.advance(172_800.0)
+        with self.assertNoLogs("llama-gate", level="INFO"):
+            await gate.discover_upstream(client)
+
 
 if __name__ == "__main__":
     unittest.main()

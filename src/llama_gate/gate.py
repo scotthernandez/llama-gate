@@ -40,6 +40,15 @@ class DynamicAdmissionGate:
         deep_threshold_ratio: float = 0.38,
         retry_after_min: float = 5.0,
         retry_after_max: float = 60.0,
+        retry_after_min_remaining: float = 2.0,
+        ema_seed: float = 10.0,
+        ema_alpha: float = 0.15,
+        ema_min_duration: float = 0.5,
+        discovery_timeout: float = 3.0,
+        probe_timeout: float = 2.0,
+        default_n_ctx: int = 131_072,
+        queue_poll_interval: float = 1.0,
+        override_log_interval: float = 86_400.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deep_threshold = deep_threshold
@@ -51,6 +60,14 @@ class DynamicAdmissionGate:
         self.deep_threshold_ratio = deep_threshold_ratio
         self.retry_after_min = retry_after_min
         self.retry_after_max = retry_after_max
+        self.retry_after_min_remaining = retry_after_min_remaining
+        self.ema_alpha = ema_alpha
+        self.ema_min_duration = ema_min_duration
+        self.discovery_timeout = discovery_timeout
+        self.probe_timeout = probe_timeout
+        self.default_n_ctx = default_n_ctx
+        self.queue_poll_interval = queue_poll_interval
+        self.override_log_interval = override_log_interval
         self._clock = clock
 
         self.active_small: int = 0
@@ -58,13 +75,19 @@ class DynamicAdmissionGate:
         self.waiting_queue: list[tuple[str, bool, float]] = []
         self.in_flight: dict[str, tuple[bool, float]] = {}
         self._cond: asyncio.Condition | None = None
-        self.turn_duration_ema: float = 10.0
+        self.turn_duration_ema: float = ema_seed
 
         self.metrics_requests_total: dict[str, int] = {"small": 0, "deep": 0}
         self.metrics_reclaimed_total: int = 0
         self.metrics_timeouts_total: int = 0
         self.metrics_reconciliations_total: int = 0
+
+        self.discovered_slots: int | None = None
+        self.discovered_n_ctx: int | None = None
+        self.discovered_deep_threshold: int | None = None
         self._discovered_once: bool = False
+        self._last_discovery_signature: tuple[int, int, int, int] | None = None
+        self._last_override_log_at: float | None = None
 
     @classmethod
     def from_config(
@@ -84,6 +107,15 @@ class DynamicAdmissionGate:
             deep_threshold_ratio=config.deep_threshold_ratio,
             retry_after_min=config.retry_after_min,
             retry_after_max=config.retry_after_max,
+            retry_after_min_remaining=config.retry_after_min_remaining,
+            ema_seed=config.ema_seed,
+            ema_alpha=config.ema_alpha,
+            ema_min_duration=config.ema_min_duration,
+            discovery_timeout=config.discovery_timeout,
+            probe_timeout=config.probe_timeout,
+            default_n_ctx=config.default_n_ctx,
+            queue_poll_interval=config.queue_poll_interval,
+            override_log_interval=config.override_log_interval,
             clock=clock,
         )
 
@@ -92,6 +124,70 @@ class DynamicAdmissionGate:
         if self._cond is None:
             self._cond = asyncio.Condition()
         return self._cond
+
+    def active_overrides(self) -> dict[str, dict[str, Any]]:
+        """Describe explicit configuration overrides compared against discovered values."""
+        overrides: dict[str, dict[str, Any]] = {}
+        if self.max_small_explicit:
+            overrides["max_parallel_small"] = {
+                "configured": self.max_parallel_small,
+                "discovered": self.discovered_slots,
+                "differs": (
+                    self.discovered_slots is not None
+                    and self.max_parallel_small != self.discovered_slots
+                ),
+            }
+        if self.deep_threshold_explicit:
+            overrides["deep_threshold"] = {
+                "configured": self.deep_threshold,
+                "discovered": self.discovered_deep_threshold,
+                "differs": (
+                    self.discovered_deep_threshold is not None
+                    and self.deep_threshold != self.discovered_deep_threshold
+                ),
+            }
+        return overrides
+
+    def _log_active_overrides(self, *, context: str, n_ctx: int) -> None:
+        for name, info in self.active_overrides().items():
+            configured = info["configured"]
+            discovered = info["discovered"]
+            if name == "max_parallel_small":
+                if info["differs"]:
+                    logger.warning(
+                        "%s: max_parallel_small=%d (override) differs from upstream /slots discovered value=%d",
+                        context,
+                        configured,
+                        discovered,
+                    )
+                else:
+                    logger.info(
+                        "%s: max_parallel_small=%d (override) matches upstream /slots discovered value=%d",
+                        context,
+                        configured,
+                        discovered,
+                    )
+            elif name == "deep_threshold":
+                if info["differs"]:
+                    logger.warning(
+                        "%s: deep_threshold=%d (override) differs from auto-discovered value=%d "
+                        "(n_ctx=%d * ratio=%.2f)",
+                        context,
+                        configured,
+                        discovered,
+                        n_ctx,
+                        self.deep_threshold_ratio,
+                    )
+                else:
+                    logger.info(
+                        "%s: deep_threshold=%d (override) matches auto-discovered value=%d "
+                        "(n_ctx=%d * ratio=%.2f)",
+                        context,
+                        configured,
+                        discovered,
+                        n_ctx,
+                        self.deep_threshold_ratio,
+                    )
 
     def _reclaim_stale_leases_locked(self) -> int:
         now = self._clock()
@@ -117,7 +213,7 @@ class DynamicAdmissionGate:
     async def discover_upstream(self, client: SlotsClient) -> bool:
         """Auto-discover slot count and context size from upstream ``/slots``."""
         try:
-            resp = await client.get("/slots", timeout=3.0)
+            resp = await client.get("/slots", timeout=self.discovery_timeout)
             if resp.status_code != 200:
                 return False
             slots = resp.json()
@@ -126,18 +222,31 @@ class DynamicAdmissionGate:
 
             total_slots = len(slots)
             first_slot = slots[0]
-            raw_n_ctx = first_slot.get("n_ctx", 131072) if isinstance(first_slot, Mapping) else 131072
-            n_ctx = raw_n_ctx if isinstance(raw_n_ctx, int) and raw_n_ctx > 0 else 131072
+            raw_n_ctx = (
+                first_slot.get("n_ctx", self.default_n_ctx)
+                if isinstance(first_slot, Mapping)
+                else self.default_n_ctx
+            )
+            n_ctx = (
+                raw_n_ctx
+                if isinstance(raw_n_ctx, int) and not isinstance(raw_n_ctx, bool) and raw_n_ctx > 0
+                else self.default_n_ctx
+            )
+            discovered_deep = max(1, int(n_ctx * self.deep_threshold_ratio))
 
             cond = self.get_cond()
             async with cond:
                 prev_slots = self.max_parallel_small
                 prev_threshold = self.deep_threshold
 
+                self.discovered_slots = total_slots
+                self.discovered_n_ctx = n_ctx
+                self.discovered_deep_threshold = discovered_deep
+
                 if not self.max_small_explicit:
                     self.max_parallel_small = total_slots
                 if not self.deep_threshold_explicit:
-                    self.deep_threshold = max(1, int(n_ctx * self.deep_threshold_ratio))
+                    self.deep_threshold = discovered_deep
 
                 changed = (
                     self.max_parallel_small != prev_slots
@@ -146,15 +255,36 @@ class DynamicAdmissionGate:
                 if changed:
                     cond.notify_all()
 
-                if not self._discovered_once or changed:
+                signature = (total_slots, n_ctx, self.max_parallel_small, self.deep_threshold)
+                now = self._clock()
+                overrides = self.active_overrides()
+                small_src = "override" if self.max_small_explicit else "auto"
+                deep_src = "override" if self.deep_threshold_explicit else "auto"
+
+                if signature != self._last_discovery_signature:
                     logger.info(
-                        "Discovered upstream llama-server topology: slots=%d, n_ctx=%d, "
-                        "max_parallel_small=%d, deep_threshold=%d",
+                        "Discovered upstream llama-server topology: slots=%d, n_ctx=%d | "
+                        "max_parallel_small=%d (%s), deep_threshold=%d (%s)",
                         total_slots,
                         n_ctx,
                         self.max_parallel_small,
+                        small_src,
                         self.deep_threshold,
+                        deep_src,
                     )
+                    if overrides:
+                        self._log_active_overrides(context="Override active", n_ctx=n_ctx)
+                        self._last_override_log_at = now
+                elif (
+                    overrides
+                    and self.override_log_interval > 0
+                    and (
+                        self._last_override_log_at is None
+                        or now - self._last_override_log_at >= self.override_log_interval
+                    )
+                ):
+                    self._log_active_overrides(context="Periodic override audit", n_ctx=n_ctx)
+                    self._last_override_log_at = now
                 else:
                     logger.debug(
                         "Refreshed upstream topology (unchanged): slots=%d, n_ctx=%d, "
@@ -164,6 +294,8 @@ class DynamicAdmissionGate:
                         self.max_parallel_small,
                         self.deep_threshold,
                     )
+
+                self._last_discovery_signature = signature
                 self._discovered_once = True
             return True
         except Exception as exc:
@@ -178,7 +310,7 @@ class DynamicAdmissionGate:
                 cond.notify_all()
 
         try:
-            resp = await client.get("/slots", timeout=2.0)
+            resp = await client.get("/slots", timeout=self.probe_timeout)
             if resp.status_code != 200:
                 return False
             slots = resp.json()
@@ -290,7 +422,10 @@ class DynamicAdmissionGate:
                         )
 
                     try:
-                        await asyncio.wait_for(cond.wait(), timeout=min(remaining, 1.0))
+                        await asyncio.wait_for(
+                            cond.wait(),
+                            timeout=min(remaining, self.queue_poll_interval),
+                        )
                     except (asyncio.TimeoutError, TimeoutError):
                         pass
             finally:
@@ -307,8 +442,10 @@ class DynamicAdmissionGate:
                 return False
 
             is_deep, lease_t = self.in_flight.pop(call_id)
-            duration = max(0.5, self._clock() - lease_t)
-            self.turn_duration_ema = 0.85 * self.turn_duration_ema + 0.15 * duration
+            duration = max(self.ema_min_duration, self._clock() - lease_t)
+            self.turn_duration_ema = (
+                (1.0 - self.ema_alpha) * self.turn_duration_ema + self.ema_alpha * duration
+            )
             if is_deep:
                 self.active_deep = max(0, self.active_deep - 1)
             else:
@@ -334,7 +471,7 @@ class DynamicAdmissionGate:
 
         now = self._clock()
         remaining_estimates = [
-            max(2.0, self.turn_duration_ema - (now - lease_t))
+            max(self.retry_after_min_remaining, self.turn_duration_ema - (now - lease_t))
             for _, lease_t in self.in_flight.values()
         ]
         next_slot_free = min(remaining_estimates)
@@ -344,11 +481,22 @@ class DynamicAdmissionGate:
         return max(self.retry_after_min, min(self.retry_after_max, estimated_wait))
 
     def snapshot(self) -> dict[str, Any]:
-        """Return a point-in-time dictionary of gate occupancy and thresholds."""
+        """Return a point-in-time dictionary of gate occupancy, thresholds, and overrides."""
+        discovered = (
+            None
+            if self.discovered_slots is None
+            else {
+                "slots": self.discovered_slots,
+                "n_ctx": self.discovered_n_ctx,
+                "deep_threshold": self.discovered_deep_threshold,
+            }
+        )
         return {
             "active_small": self.active_small,
             "active_deep": self.active_deep,
             "waiting_queue_depth": len(self.waiting_queue),
             "deep_threshold": self.deep_threshold,
             "max_parallel_small": self.max_parallel_small,
+            "discovered": discovered,
+            "overrides": self.active_overrides(),
         }

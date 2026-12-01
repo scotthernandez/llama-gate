@@ -18,11 +18,11 @@ Static concurrency limits (e.g., setting `-np 1` or capping a client semaphore a
 
 `llama-gate` solves this at the HTTP proxy boundary:
 
-- **Auto-discovery from `/slots`:** Reads slot count (`max_parallel_small`) and context size (`n_ctx`) directly from `llama-server` on startup and periodically refreshes them.
+- **Auto-discovery & override auditing:** Reads slot count (`max_parallel_small`) and context size (`n_ctx`) from `/slots` on startup, respects explicit overrides, and logs any mismatch between overrides and discovered hardware values at startup, on topology changes, and once per day.
 - **Leak-proof slot leases:** Releases slots via guaranteed async generator `finally:` blocks, Starlette `BackgroundTask` fallback, client disconnect detection (`is_disconnected()`), a monotonic-clock watchdog TTL, and periodic physical `/slots` reconciliation.
 - **Smart `HTTP 429` backpressure:** Queues requests up to `queue_timeout` (default `20s`), then fails fast with an OpenAI-compatible `429` JSON error and a dynamic `Retry-After` header computed from an exponential moving average (EMA) of completed turn durations and current queue depth.
-- **Zero interference with non-completion traffic:** Supports `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses` on the gated path, while transparently passing through `/v1/models`, `/props`, `/slots`, `/tokenize`, and Web UI assets.
-- **Observability built in:** Exposes `/health` for load-balancer failover and `/metrics` merging upstream `llama-server` Prometheus metrics with gate admission counters.
+- **Configurable gated paths:** Defaults to `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses` (customizable via `LLAMA_GATE_GATED_PATHS` / `--gated-paths`), while transparently passing through `/v1/models`, `/props`, `/slots`, `/tokenize`, and Web UI assets.
+- **Observability with quiet health probes:** Exposes `/health` (with active discovery & override status) and `/metrics` merging upstream `llama-server` Prometheus metrics with gate counters, while keeping 1 Hz load-balancer `/health` probes silent unless state transitions occur.
 
 ---
 
@@ -92,7 +92,13 @@ curl -s http://127.0.0.1:1233/health | python3 -m json.tool
     "active_deep": 0,
     "waiting_queue_depth": 0,
     "deep_threshold": 49807,
-    "max_parallel_small": 2
+    "max_parallel_small": 2,
+    "discovered": {
+      "slots": 2,
+      "n_ctx": 131072,
+      "deep_threshold": 49807
+    },
+    "overrides": {}
   },
   "upstream": "healthy"
 }
@@ -109,15 +115,18 @@ All settings can be configured via environment variables (`LLAMA_GATE_*`) or CLI
 | `LLAMA_GATE_UPSTREAM_URL` | `--upstream-url` | `http://127.0.0.1:1235` | Upstream `llama-server` base URL |
 | `LLAMA_GATE_HOST` | `--host` | `127.0.0.1` | Bind host address |
 | `LLAMA_GATE_PORT` | `--port` | `1233` | Bind port |
+| `LLAMA_GATE_GATED_PATHS` | `--gated-paths` | OpenAI / llama.cpp / Anthropic / Responses paths | Comma-separated completion paths to gate |
 | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | Auto (`0.38 * n_ctx`) or `50000` | Prompt token cutoff for solitary deep mode |
 | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `0.38` | Fraction of `n_ctx` used when auto-discovering threshold |
 | `LLAMA_GATE_MAX_SMALL` | `--max-small` | Auto (`/slots` count) or `2` | Maximum concurrent small requests |
 | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `20.0` | Queue wait timeout (seconds) before returning `429` |
 | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `300.0` | Stale lease reclamation TTL (seconds) |
 | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `15.0` | Background `/slots` poll interval (`0` disables) |
-| `LLAMA_GATE_LOG_LEVEL` | `--log-level` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
+| `LLAMA_GATE_OVERRIDE_LOG_INTERVAL` | `--override-log-interval` | `86400.0` | Periodic override audit reminder interval (`0` disables) |
+| `LLAMA_GATE_HTTP_LOG_LEVEL` | `--http-log-level` | `WARNING` | `httpx`/`httpcore` log level (silences health-check chatter) |
+| `LLAMA_GATE_LOG_LEVEL` | `--log-level` | `INFO` | Application logging verbosity |
 
-For the complete configuration reference (including pool limits, retry clamping, and token estimation tuning), see [docs/configuration.md](docs/configuration.md).
+For the complete configuration reference (including timeouts, EMA tuning, pool limits, and health-check log filtering), see [docs/configuration.md](docs/configuration.md).
 
 ---
 

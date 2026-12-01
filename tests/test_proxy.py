@@ -266,6 +266,78 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(gate.deep_threshold, int(65536 * 0.38))
             self.assertFalse(up.is_closed)
 
+    async def test_custom_gated_paths(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"path": request.url.path})
+
+        cfg = GateConfig(gated_paths=("/custom/infer",), reconcile_interval=0.0)
+        _, gate, up, client = self._make_client(handler, config=cfg)
+
+        async with up, client:
+            resp_passthrough = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp_passthrough.status_code, 200)
+            self.assertEqual(gate.metrics_requests_total["small"], 0)
+
+            resp_gated = await client.post(
+                "/custom/infer",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp_gated.status_code, 200)
+            self.assertEqual(gate.metrics_requests_total["small"], 1)
+
+    async def test_health_includes_discovery_overrides_and_logs_transitions_only(self) -> None:
+        upstream_status = 200
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/slots":
+                return httpx.Response(
+                    200,
+                    json=[{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(4)],
+                )
+            if request.url.path == "/health":
+                return httpx.Response(upstream_status, json={"status": "ok"})
+            return httpx.Response(404)
+
+        cfg = GateConfig(
+            max_parallel_small=2,
+            max_small_explicit=True,
+            reconcile_interval=0.0,
+        )
+        app, _, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            async with app.router.lifespan_context(app):
+                # Steady-state healthy probes emit no INFO/WARNING logs
+                with self.assertNoLogs("llama-gate", level="INFO"):
+                    r1 = await client.get("/health")
+                    r2 = await client.get("/health")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r2.status_code, 200)
+                gate_info = r1.json()["gate"]
+                self.assertEqual(gate_info["discovered"]["slots"], 4)
+                self.assertTrue(gate_info["overrides"]["max_parallel_small"]["differs"])
+
+                # Transition healthy -> unhealthy logs WARNING once
+                upstream_status = 503
+                with self.assertLogs("llama-gate", level="WARNING") as fail_logs:
+                    r3 = await client.get("/health")
+                self.assertEqual(r3.status_code, 503)
+                self.assertIn("upstream_unhealthy:503", "\n".join(fail_logs.output))
+
+                # Repeated identical unhealthy probe stays silent at INFO/WARNING
+                with self.assertNoLogs("llama-gate", level="INFO"):
+                    r4 = await client.get("/health")
+                self.assertEqual(r4.status_code, 503)
+
+                # Recovery back to healthy logs INFO once
+                upstream_status = 200
+                with self.assertLogs("llama-gate", level="INFO") as rec_logs:
+                    r5 = await client.get("/health")
+                self.assertEqual(r5.status_code, 200)
+                self.assertIn("recovered", "\n".join(rec_logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

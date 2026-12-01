@@ -8,7 +8,34 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from . import __version__
-from .config import VALID_LOG_LEVELS, GateConfig
+from .config import (
+    VALID_LOG_LEVELS,
+    GateConfig,
+    parse_gated_paths,
+    parse_optional_float,
+)
+
+
+class HealthCheckAccessFilter(logging.Filter):
+    """Suppress HTTP 200 ``GET /health`` entries from ``uvicorn.access`` logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method = str(args[1]).upper()
+            raw_path = str(args[2]).split("?", 1)[0]
+            try:
+                status = int(args[4])
+            except (TypeError, ValueError):
+                status = 0
+            return not (method == "GET" and raw_path == "/health" and status == 200)
+
+        message = record.getMessage().rstrip()
+        if (
+            '"GET /health ' in message or '"GET /health?' in message
+        ) and message.endswith(" 200"):
+            return False
+        return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--upstream-url",
         help="Upstream llama-server base URL (env: LLAMA_GATE_UPSTREAM_URL, default: http://127.0.0.1:1235)",
+    )
+    parser.add_argument(
+        "--gated-paths",
+        help="Comma-separated completion paths subject to admission control (env: LLAMA_GATE_GATED_PATHS)",
     )
     parser.add_argument(
         "--deep-threshold",
@@ -51,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--chars-per-token",
+        type=float,
+        help="Estimated characters per token heuristic (env: LLAMA_GATE_CHARS_PER_TOKEN, default: 3.3)",
+    )
+    parser.add_argument(
         "--queue-timeout",
         type=float,
         help="Seconds to wait in admission queue before returning HTTP 429 (env: LLAMA_GATE_QUEUE_TIMEOUT)",
@@ -66,10 +102,56 @@ def build_parser() -> argparse.ArgumentParser:
         help="Background /slots reconciliation interval in seconds, 0 disables (env: LLAMA_GATE_RECONCILE_INTERVAL)",
     )
     parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        help="Upstream TCP connect timeout in seconds (env: LLAMA_GATE_CONNECT_TIMEOUT, default: 5.0)",
+    )
+    parser.add_argument(
+        "--read-timeout",
+        help="Upstream read timeout in seconds, or 0/none for unbounded (env: LLAMA_GATE_READ_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--probe-timeout",
+        type=float,
+        help="Timeout in seconds for /health, /metrics, and /slots probes (env: LLAMA_GATE_PROBE_TIMEOUT, default: 2.0)",
+    )
+    parser.add_argument(
+        "--discovery-timeout",
+        type=float,
+        help="Timeout in seconds for startup/periodic /slots discovery (env: LLAMA_GATE_DISCOVERY_TIMEOUT, default: 3.0)",
+    )
+    parser.add_argument(
+        "--retry-after-min",
+        type=float,
+        help="Minimum Retry-After header seconds on HTTP 429 (env: LLAMA_GATE_RETRY_AFTER_MIN, default: 5.0)",
+    )
+    parser.add_argument(
+        "--retry-after-max",
+        type=float,
+        help="Maximum Retry-After header seconds on HTTP 429 (env: LLAMA_GATE_RETRY_AFTER_MAX, default: 60.0)",
+    )
+    parser.add_argument(
+        "--override-log-interval",
+        type=float,
+        help="Seconds between periodic override audit logs, 0 disables (env: LLAMA_GATE_OVERRIDE_LOG_INTERVAL, default: 86400)",
+    )
+    parser.add_argument(
         "--log-level",
         choices=sorted(VALID_LOG_LEVELS),
         type=str.upper,
         help="Logging verbosity level (env: LLAMA_GATE_LOG_LEVEL, default: INFO)",
+    )
+    parser.add_argument(
+        "--http-log-level",
+        choices=sorted(VALID_LOG_LEVELS),
+        type=str.upper,
+        help="Log level for upstream httpx/httpcore clients (env: LLAMA_GATE_HTTP_LOG_LEVEL, default: WARNING)",
+    )
+    parser.add_argument(
+        "--log-health-checks",
+        action="store_true",
+        default=None,
+        help="Include HTTP 200 GET /health entries when --access-log is enabled (env: LLAMA_GATE_LOG_HEALTH_CHECKS)",
     )
     parser.add_argument(
         "--access-log",
@@ -94,6 +176,8 @@ def apply_cli_overrides(config: GateConfig, args: argparse.Namespace) -> GateCon
         updates["port"] = args.port
     if args.upstream_url is not None:
         updates["upstream_url"] = args.upstream_url
+    if args.gated_paths is not None:
+        updates["gated_paths"] = parse_gated_paths(args.gated_paths)
     if args.deep_threshold is not None:
         updates["deep_threshold"] = args.deep_threshold
         updates["deep_threshold_explicit"] = True
@@ -102,29 +186,65 @@ def apply_cli_overrides(config: GateConfig, args: argparse.Namespace) -> GateCon
     if args.max_small is not None:
         updates["max_parallel_small"] = args.max_small
         updates["max_small_explicit"] = True
+    if args.chars_per_token is not None:
+        updates["chars_per_token"] = args.chars_per_token
     if args.queue_timeout is not None:
         updates["queue_timeout"] = args.queue_timeout
     if args.watchdog_ttl is not None:
         updates["watchdog_ttl"] = args.watchdog_ttl
     if args.reconcile_interval is not None:
         updates["reconcile_interval"] = args.reconcile_interval
+    if args.connect_timeout is not None:
+        updates["connect_timeout"] = args.connect_timeout
+    if args.read_timeout is not None:
+        updates["read_timeout"] = parse_optional_float(args.read_timeout, key="--read-timeout")
+    if args.probe_timeout is not None:
+        updates["probe_timeout"] = args.probe_timeout
+    if args.discovery_timeout is not None:
+        updates["discovery_timeout"] = args.discovery_timeout
+    if args.retry_after_min is not None:
+        updates["retry_after_min"] = args.retry_after_min
+    if args.retry_after_max is not None:
+        updates["retry_after_max"] = args.retry_after_max
+    if args.override_log_interval is not None:
+        updates["override_log_interval"] = args.override_log_interval
     if args.log_level is not None:
         updates["log_level"] = args.log_level
+    if args.http_log_level is not None:
+        updates["http_log_level"] = args.http_log_level
+    if args.log_health_checks is not None:
+        updates["log_health_checks"] = args.log_health_checks
 
     if not updates:
         return config
     return replace(config, **updates)
 
 
-def configure_logging(level: str) -> None:
-    """Configure standardized log formatting for llama-gate."""
+def configure_logging(
+    level: str,
+    *,
+    http_log_level: str = "WARNING",
+    log_health_checks: bool = False,
+) -> None:
+    """Configure standardized log formatting and quiet upstream/health-check noise."""
     numeric_level = getattr(logging, level.upper(), logging.INFO)
+    http_numeric_level = getattr(logging, http_log_level.upper(), logging.WARNING)
+
     logging.basicConfig(
         level=numeric_level,
         format="%(asctime)s [%(levelname)s] [llama-gate] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     logging.getLogger("llama-gate").setLevel(numeric_level)
+    logging.getLogger("httpx").setLevel(http_numeric_level)
+    logging.getLogger("httpcore").setLevel(http_numeric_level)
+
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.filters[:] = [
+        flt for flt in access_logger.filters if not isinstance(flt, HealthCheckAccessFilter)
+    ]
+    if not log_health_checks:
+        access_logger.addFilter(HealthCheckAccessFilter())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -138,7 +258,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    configure_logging(config.log_level)
+    configure_logging(
+        config.log_level,
+        http_log_level=config.http_log_level,
+        log_health_checks=config.log_health_checks,
+    )
 
     import uvicorn
 
