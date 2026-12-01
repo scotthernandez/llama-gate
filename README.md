@@ -54,7 +54,7 @@ flowchart LR
     Controller -.->|"Periodic /slots discovery & reconcile"| Server
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the state machine, streaming lifecycle, and `Retry-After` formula.
+See [docs/architecture.md](docs/architecture.md) for the state machine, streaming lifecycle, and `Retry-After` formula, and [docs/SPEC.md](docs/SPEC.md) for the normative specification (config contract, expected behavior, and unmanaged boundaries).
 
 ---
 
