@@ -162,12 +162,22 @@ ruff check src tests
 pytest -v
 ```
 
-Core admission, token estimation, and config modules (`gate.py`, `tokens.py`, `config.py`, `metrics.py`) have zero web-framework dependencies and can also be tested with the Python standard library alone:
+Core admission, token estimation, and config modules (`gate.py`, `tokens.py`, `config.py`, `metrics.py`) have zero web-framework dependencies and can also be tested with the Python standard library alone (including spec-to-code drift checks and multi-seed stateful property fuzzing):
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_gate.py" -v
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_tokens.py" -v
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_cli_and_config.py" -v
+PYTHONPATH=src python3 -m unittest discover -s tests -p "test_spec_conformance.py" -v
+PYTHONPATH=src python3 -m unittest discover -s tests -p "test_stateful_properties.py" -v
+```
+
+For formal verification of the admission state machine in [Quint](spec/README.md):
+
+```bash
+npx --yes @informalsystems/quint typecheck spec/admission_gate.qnt
+npx --yes @informalsystems/quint test spec/admission_gate.qnt
+npx --yes @informalsystems/quint run spec/admission_gate.qnt --invariant=safetyInv --max-samples=2000 --max-steps=40
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

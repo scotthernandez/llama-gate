@@ -343,6 +343,18 @@ class DynamicAdmissionGate:
             logger.debug("Upstream /slots reconciliation probe failed: %s", exc)
             return False
 
+    def _can_admit_locked(self, idx: int) -> bool:
+        """Evaluate whether ``waiting_queue[idx]`` is eligible for admission right now."""
+        _, is_deep, _ = self.waiting_queue[idx]
+        if is_deep:
+            return idx == 0 and self.active_deep == 0 and self.active_small == 0
+        has_deep_ahead = any(d for _, d, _ in self.waiting_queue[:idx])
+        return (
+            self.active_deep == 0
+            and self.active_small < self.max_parallel_small
+            and not has_deep_ahead
+        )
+
     async def acquire(
         self,
         call_id: str,
@@ -380,20 +392,7 @@ class DynamicAdmissionGate:
                     if idx is None:
                         raise RuntimeError(f"call_id {call_id} unexpectedly dropped from waiting_queue")
 
-                    can_run = False
-                    if is_deep:
-                        if idx == 0 and self.active_deep == 0 and self.active_small == 0:
-                            can_run = True
-                    else:
-                        has_deep_ahead = any(d for _, d, _ in self.waiting_queue[:idx])
-                        if (
-                            self.active_deep == 0
-                            and self.active_small < self.max_parallel_small
-                            and not has_deep_ahead
-                        ):
-                            can_run = True
-
-                    if can_run:
+                    if self._can_admit_locked(idx):
                         self.waiting_queue.pop(idx)
                         if is_deep:
                             self.active_deep += 1
@@ -500,3 +499,38 @@ class DynamicAdmissionGate:
             "discovered": discovered,
             "overrides": self.active_overrides(),
         }
+
+    def check_invariants(self) -> None:
+        """Verify runtime safety invariants; raises AssertionError if violated."""
+        if self.active_small < 0:
+            raise AssertionError(f"active_small negative: {self.active_small}")
+        if not (0 <= self.active_deep <= 1):
+            raise AssertionError(f"active_deep out of bounds [0, 1]: {self.active_deep}")
+        if self.active_deep > 0 and self.active_small > 0:
+            raise AssertionError(
+                f"Mutual exclusion violated: active_deep={self.active_deep}, active_small={self.active_small}"
+            )
+
+        in_flight_deep = sum(1 for is_deep, _ in self.in_flight.values() if is_deep)
+        in_flight_small = sum(1 for is_deep, _ in self.in_flight.values() if not is_deep)
+        if in_flight_deep != self.active_deep or in_flight_small != self.active_small:
+            raise AssertionError(
+                "Lease conservation violated: "
+                f"counters=({self.active_small}, {self.active_deep}) "
+                f"in_flight=({in_flight_small}, {in_flight_deep})"
+            )
+
+        queue_ids = [cid for cid, _, _ in self.waiting_queue]
+        if len(queue_ids) != len(set(queue_ids)):
+            raise AssertionError(f"Duplicate call_ids in waiting_queue: {queue_ids}")
+        overlap = set(queue_ids) & set(self.in_flight.keys())
+        if overlap:
+            raise AssertionError(f"call_ids present in both waiting_queue and in_flight: {overlap}")
+
+        if self.turn_duration_ema <= 0:
+            raise AssertionError(f"turn_duration_ema must be > 0, got {self.turn_duration_ema}")
+        retry_after = self.calculate_dynamic_retry_after()
+        if not (self.retry_after_min <= retry_after <= self.retry_after_max):
+            raise AssertionError(
+                f"retry_after={retry_after} outside [{self.retry_after_min}, {self.retry_after_max}]"
+            )

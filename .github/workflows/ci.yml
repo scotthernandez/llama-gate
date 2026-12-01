@@ -27,6 +27,8 @@ jobs:
           PYTHONPATH=src python -m unittest discover -s tests -p "test_gate.py" -v
           PYTHONPATH=src python -m unittest discover -s tests -p "test_tokens.py" -v
           PYTHONPATH=src python -m unittest discover -s tests -p "test_cli_and_config.py" -v
+          PYTHONPATH=src python -m unittest discover -s tests -p "test_spec_conformance.py" -v
+          PYTHONPATH=src python -m unittest discover -s tests -p "test_stateful_properties.py" -v
 
       - name: Install package and dev dependencies
         run: |
@@ -43,3 +45,20 @@ jobs:
         run: |
           llama-gate --version
           llama-gate --help >/dev/null
+
+  quint-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Typecheck, test, and simulate Quint admission specification
+        run: |
+          npx --yes @informalsystems/quint typecheck spec/admission_gate.qnt
+          npx --yes @informalsystems/quint test spec/admission_gate.qnt
+          npx --yes @informalsystems/quint run spec/admission_gate.qnt --invariant=safetyInv --max-samples=2000 --max-steps=40
