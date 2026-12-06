@@ -49,6 +49,10 @@ class DynamicAdmissionGate:
         default_n_ctx: int = 131_072,
         queue_poll_interval: float = 1.0,
         override_log_interval: float = 86_400.0,
+        max_background: int | None = None,
+        background_reserve_slots: int = 0,
+        background_queue_timeout: float | None = None,
+        peer_slots_url: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deep_threshold = deep_threshold
@@ -68,10 +72,17 @@ class DynamicAdmissionGate:
         self.default_n_ctx = default_n_ctx
         self.queue_poll_interval = queue_poll_interval
         self.override_log_interval = override_log_interval
+        self.max_background = max_background
+        self.background_reserve_slots = background_reserve_slots
+        self.background_queue_timeout = background_queue_timeout
+        self.peer_slots_url = peer_slots_url
         self._clock = clock
 
         self.active_small: int = 0
         self.active_deep: int = 0
+        self.active_background: int = 0
+        self.background_calls: set[str] = set()
+        self.peer_busy: bool = False
         self.waiting_queue: list[tuple[str, bool, float]] = []
         self.in_flight: dict[str, tuple[bool, float]] = {}
         self._cond: asyncio.Condition | None = None
@@ -116,6 +127,10 @@ class DynamicAdmissionGate:
             default_n_ctx=config.default_n_ctx,
             queue_poll_interval=config.queue_poll_interval,
             override_log_interval=config.override_log_interval,
+            max_background=config.max_background,
+            background_reserve_slots=config.background_reserve_slots,
+            background_queue_timeout=config.background_queue_timeout,
+            peer_slots_url=config.peer_slots_url,
             clock=clock,
         )
 
@@ -198,6 +213,9 @@ class DynamicAdmissionGate:
         ]
         for cid in stale:
             was_deep, _ = self.in_flight.pop(cid)
+            if cid in self.background_calls:
+                self.background_calls.discard(cid)
+                self.active_background = max(0, self.active_background - 1)
             if was_deep:
                 self.active_deep = max(0, self.active_deep - 1)
             else:
@@ -302,12 +320,47 @@ class DynamicAdmissionGate:
             logger.warning("Could not auto-discover upstream specs (using current settings): %s", exc)
             return False
 
+    async def probe_peer_slots(self, client: SlotsClient) -> bool:
+        """Probe optional peer_slots_url and update fail-open peer_busy state."""
+        cond = self.get_cond()
+        if not self.peer_slots_url:
+            async with cond:
+                prev = self.peer_busy
+                self.peer_busy = False
+                if prev:
+                    cond.notify_all()
+            return False
+
+        busy = False
+        try:
+            resp = await client.get(self.peer_slots_url, timeout=self.probe_timeout)
+            if resp.status_code == 200:
+                slots = resp.json()
+                if isinstance(slots, list):
+                    busy = any(
+                        isinstance(slot, Mapping) and bool(slot.get("is_processing", False))
+                        for slot in slots
+                    )
+        except Exception as exc:
+            logger.debug("Peer /slots probe failed (%s); failing open: %s", self.peer_slots_url, exc)
+            busy = False
+
+        async with cond:
+            prev = self.peer_busy
+            self.peer_busy = busy
+            if prev != busy and not busy:
+                cond.notify_all()
+        return busy
+
     async def reconcile_active_slots(self, client: SlotsClient) -> bool:
         """Reclaim expired leases and cross-check counters against physical ``/slots``."""
         cond = self.get_cond()
         async with cond:
             if self._reclaim_stale_leases_locked() > 0:
                 cond.notify_all()
+
+        if self.peer_slots_url:
+            await self.probe_peer_slots(client)
 
         try:
             resp = await client.get("/slots", timeout=self.probe_timeout)
@@ -326,15 +379,19 @@ class DynamicAdmissionGate:
                 if (
                     upstream_active == 0
                     and len(self.in_flight) == 0
-                    and (self.active_small > 0 or self.active_deep > 0)
+                    and (self.active_small > 0 or self.active_deep > 0 or self.active_background > 0)
                 ):
                     logger.warning(
-                        "Reconciled out-of-sync gate state with physical /slots: small=%d->0, deep=%d->0",
+                        "Reconciled out-of-sync gate state with physical /slots: small=%d->0, deep=%d->0, bg=%d->0",
                         self.active_small,
                         self.active_deep,
+                        self.active_background,
                     )
                     self.active_small = 0
                     self.active_deep = 0
+                    self.active_background = 0
+                    waiting_ids = {cid for cid, _, _ in self.waiting_queue}
+                    self.background_calls.intersection_update(waiting_ids)
                     self.metrics_reconciliations_total += 1
                     cond.notify_all()
                     return True
@@ -345,24 +402,62 @@ class DynamicAdmissionGate:
 
     def _can_admit_locked(self, idx: int) -> bool:
         """Evaluate whether ``waiting_queue[idx]`` is eligible for admission right now."""
-        _, is_deep, _ = self.waiting_queue[idx]
+        cid, is_deep, _ = self.waiting_queue[idx]
+        is_bg = cid in self.background_calls
+
+        if not is_bg:
+            if is_deep:
+                has_interactive_ahead = any(
+                    c not in self.background_calls for c, _, _ in self.waiting_queue[:idx]
+                )
+                return not has_interactive_ahead and self.active_deep == 0 and self.active_small == 0
+            has_interactive_deep_ahead = any(
+                d and (c not in self.background_calls) for c, d, _ in self.waiting_queue[:idx]
+            )
+            return (
+                self.active_deep == 0
+                and self.active_small < self.max_parallel_small
+                and not has_interactive_deep_ahead
+            )
+
+        if any(c not in self.background_calls for c, _, _ in self.waiting_queue):
+            return False
+        if self.peer_busy:
+            return False
+        if self.max_background is not None and self.active_background >= self.max_background:
+            return False
         if is_deep:
             return idx == 0 and self.active_deep == 0 and self.active_small == 0
-        has_deep_ahead = any(d for _, d, _ in self.waiting_queue[:idx])
+        bg_slot_ceiling = max(1, self.max_parallel_small - self.background_reserve_slots)
+        has_bg_deep_ahead = any(d for _, d, _ in self.waiting_queue[:idx])
         return (
             self.active_deep == 0
-            and self.active_small < self.max_parallel_small
-            and not has_deep_ahead
+            and self.active_small < bg_slot_ceiling
+            and not has_bg_deep_ahead
         )
+
+    def effective_queue_timeout(
+        self, timeout: float | None = None, *, priority: str = "interactive"
+    ) -> float:
+        """Resolve effective queue timeout considering per-request and background overrides."""
+        if timeout is not None:
+            return timeout
+        is_bg = (priority or "interactive").strip().lower() == "background"
+        if is_bg and self.background_queue_timeout is not None:
+            return self.background_queue_timeout
+        return self.queue_timeout
 
     async def acquire(
         self,
         call_id: str,
         tokens: int,
         timeout: float | None = None,
+        *,
+        priority: str = "interactive",
     ) -> bool:
-        """Acquire slot admission according to token-length isolation and FIFO ordering."""
-        effective_timeout = self.queue_timeout if timeout is None else timeout
+        """Acquire slot admission according to token-length isolation, priority, and FIFO ordering."""
+        is_bg = (priority or "interactive").strip().lower() == "background"
+        effective_timeout = self.effective_queue_timeout(timeout, priority=priority)
         cond = self.get_cond()
         is_deep = tokens >= self.deep_threshold
 
@@ -374,6 +469,8 @@ class DynamicAdmissionGate:
                 cond.notify_all()
 
             now = self._clock()
+            if is_bg:
+                self.background_calls.add(call_id)
             self.waiting_queue.append((call_id, is_deep, now))
             start_t = now
 
@@ -398,15 +495,19 @@ class DynamicAdmissionGate:
                             self.active_deep += 1
                         else:
                             self.active_small += 1
+                        if is_bg:
+                            self.active_background += 1
                         self.in_flight[call_id] = (is_deep, self._clock())
                         cond.notify_all()
                         logger.info(
-                            "Admitted %s (deep=%s, tokens=%d) | Active: small=%d, deep=%d | Queue: %d",
+                            "Admitted %s (deep=%s, bg=%s, tokens=%d) | Active: small=%d, deep=%d, bg=%d | Queue: %d",
                             call_id,
                             is_deep,
+                            is_bg,
                             tokens,
                             self.active_small,
                             self.active_deep,
+                            self.active_background,
                             len(self.waiting_queue),
                         )
                         return is_deep
@@ -417,7 +518,7 @@ class DynamicAdmissionGate:
                         self.metrics_timeouts_total += 1
                         raise asyncio.TimeoutError(
                             f"Admission queue timeout after {elapsed:.1f}s "
-                            f"(tokens={tokens}, deep={is_deep})"
+                            f"(tokens={tokens}, deep={is_deep}, priority={'background' if is_bg else 'interactive'})"
                         )
 
                     try:
@@ -431,6 +532,8 @@ class DynamicAdmissionGate:
                 self.waiting_queue = [
                     (cid, d, t) for (cid, d, t) in self.waiting_queue if cid != call_id
                 ]
+                if call_id not in self.in_flight:
+                    self.background_calls.discard(call_id)
                 cond.notify_all()
 
     async def release(self, call_id: str) -> bool:
@@ -441,6 +544,9 @@ class DynamicAdmissionGate:
                 return False
 
             is_deep, lease_t = self.in_flight.pop(call_id)
+            if call_id in self.background_calls:
+                self.background_calls.discard(call_id)
+                self.active_background = max(0, self.active_background - 1)
             duration = max(self.ema_min_duration, self._clock() - lease_t)
             self.turn_duration_ema = (
                 (1.0 - self.ema_alpha) * self.turn_duration_ema + self.ema_alpha * duration
@@ -451,13 +557,14 @@ class DynamicAdmissionGate:
                 self.active_small = max(0, self.active_small - 1)
 
             logger.info(
-                "Released %s (deep=%s, dur=%.1fs, ema=%.1fs) | Active: small=%d, deep=%d | Queue: %d",
+                "Released %s (deep=%s, dur=%.1fs, ema=%.1fs) | Active: small=%d, deep=%d, bg=%d | Queue: %d",
                 call_id,
                 is_deep,
                 duration,
                 self.turn_duration_ema,
                 self.active_small,
                 self.active_deep,
+                self.active_background,
                 len(self.waiting_queue),
             )
             cond.notify_all()
@@ -493,6 +600,8 @@ class DynamicAdmissionGate:
         return {
             "active_small": self.active_small,
             "active_deep": self.active_deep,
+            "active_background": self.active_background,
+            "peer_busy": self.peer_busy,
             "waiting_queue_depth": len(self.waiting_queue),
             "deep_threshold": self.deep_threshold,
             "max_parallel_small": self.max_parallel_small,
@@ -510,14 +619,23 @@ class DynamicAdmissionGate:
             raise AssertionError(
                 f"Mutual exclusion violated: active_deep={self.active_deep}, active_small={self.active_small}"
             )
+        if self.active_background < 0 or self.active_background > self.active_small + self.active_deep:
+            raise AssertionError(
+                f"active_background out of bounds: {self.active_background} vs total {self.active_small + self.active_deep}"
+            )
 
         in_flight_deep = sum(1 for is_deep, _ in self.in_flight.values() if is_deep)
         in_flight_small = sum(1 for is_deep, _ in self.in_flight.values() if not is_deep)
-        if in_flight_deep != self.active_deep or in_flight_small != self.active_small:
+        in_flight_bg = sum(1 for cid in self.in_flight if cid in self.background_calls)
+        if (
+            in_flight_deep != self.active_deep
+            or in_flight_small != self.active_small
+            or in_flight_bg != self.active_background
+        ):
             raise AssertionError(
                 "Lease conservation violated: "
-                f"counters=({self.active_small}, {self.active_deep}) "
-                f"in_flight=({in_flight_small}, {in_flight_deep})"
+                f"counters=({self.active_small}, {self.active_deep}, bg={self.active_background}) "
+                f"in_flight=({in_flight_small}, {in_flight_deep}, bg={in_flight_bg})"
             )
 
         queue_ids = [cid for cid, _, _ in self.waiting_queue]

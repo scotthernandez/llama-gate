@@ -338,6 +338,69 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r5.status_code, 200)
                 self.assertIn("recovered", "\n".join(rec_logs.output))
 
+    async def test_priority_and_queue_timeout_headers_and_body_stripped(self) -> None:
+        captured: list[tuple[dict[str, str], dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            import json as _json
+
+            payload = _json.loads(request.content.decode("utf-8")) if request.content else {}
+            captured.append((dict(request.headers), payload))
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok"})
+            if request.url.path == "/metrics":
+                return httpx.Response(200, text="")
+            return httpx.Response(200, json={"ok": True})
+
+        cfg = GateConfig(
+            max_parallel_small=2,
+            max_background=1,
+            background_queue_timeout=0.0,
+            reconcile_interval=0.0,
+        )
+        _, gate, up, client = self._make_client(handler, config=cfg)
+
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "X-Llama-Gate-Priority": "background",
+                    "X-Llama-Gate-Queue-Timeout": "0.5",
+                },
+                json={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "x_priority": "background",
+                    "x_queue_timeout": 1.0,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            sent_headers, sent_body = captured[-1]
+            lowered = {k.lower(): v for k, v in sent_headers.items()}
+            self.assertNotIn("x-llama-gate-priority", lowered)
+            self.assertNotIn("x-llama-gate-queue-timeout", lowered)
+            self.assertNotIn("x_priority", sent_body)
+            self.assertNotIn("x_queue_timeout", sent_body)
+
+            # While a background slot is held (max_background=1), another background call fails fast (429)
+            await gate.acquire("bg_held", tokens=100, priority="background")
+            resp_429 = await client.post(
+                "/v1/chat/completions",
+                headers={"X-Llama-Gate-Priority": "background"},
+                json={"messages": [{"role": "user", "content": "blocked"}]},
+            )
+            self.assertEqual(resp_429.status_code, 429)
+
+            health = await client.get("/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json()["gate"]["active_background"], 1)
+            self.assertFalse(health.json()["gate"]["peer_busy"])
+
+            metrics = await client.get("/metrics")
+            self.assertEqual(metrics.status_code, 200)
+            self.assertIn("llama_gate_active_background_slots 1", metrics.text)
+            self.assertIn("llama_gate_peer_busy 0", metrics.text)
+            await gate.release("bg_held")
+
 
 if __name__ == "__main__":
     unittest.main()

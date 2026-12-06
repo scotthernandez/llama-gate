@@ -53,6 +53,31 @@ def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
     raise ValueError(f"Invalid boolean value for {key}: {environ[key]!r}")
 
 
+def parse_optional_int(raw: str, *, key: str = "value") -> int | None:
+    """Parse an int where empty, 'none', 'null', or '0' represents unbounded (None)."""
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "null"}:
+        return None
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer value for {key}: {raw!r}") from exc
+    if parsed == 0:
+        return None
+    return parsed
+
+
+def parse_optional_nonneg_float(raw: str, *, key: str = "value") -> float | None:
+    """Parse a non-negative float where empty, 'none', or 'null' represents None (0.0 preserved)."""
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "null"}:
+        return None
+    try:
+        return float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid float value for {key}: {raw!r}") from exc
+
+
 def parse_optional_float(raw: str, *, key: str = "value") -> float | None:
     """Parse a float where empty, 'none', 'null', or '0' represents unbounded (None)."""
     cleaned = raw.strip().lower()
@@ -108,6 +133,10 @@ class GateConfig:
     override_log_interval: float = 86_400.0
     http_log_level: str = "WARNING"
     log_health_checks: bool = False
+    max_background: int | None = None
+    background_reserve_slots: int = 0
+    background_queue_timeout: float | None = None
+    peer_slots_url: str | None = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -217,6 +246,31 @@ class GateConfig:
                 f"override_log_interval must be >= 0 (0 disables periodic reminders), got {self.override_log_interval}"
             )
 
+        if self.max_background is not None and self.max_background <= 0:
+            raise ValueError(f"max_background must be > 0 or None, got {self.max_background}")
+
+        if self.background_reserve_slots < 0:
+            raise ValueError(
+                f"background_reserve_slots must be >= 0, got {self.background_reserve_slots}"
+            )
+
+        if self.background_queue_timeout is not None and self.background_queue_timeout < 0:
+            raise ValueError(
+                f"background_queue_timeout must be >= 0 or None, got {self.background_queue_timeout}"
+            )
+
+        if self.peer_slots_url is not None:
+            cleaned_peer = self.peer_slots_url.strip()
+            if cleaned_peer.lower() in {"", "none", "null"}:
+                self.peer_slots_url = None
+            else:
+                parsed_peer = urlparse(cleaned_peer)
+                if parsed_peer.scheme not in {"http", "https"} or not parsed_peer.netloc:
+                    raise ValueError(
+                        f"peer_slots_url must be a valid http:// or https:// URL or None, got {self.peer_slots_url!r}"
+                    )
+                self.peer_slots_url = cleaned_peer
+
         normalized_level = self.log_level.strip().upper()
         if normalized_level not in VALID_LOG_LEVELS:
             raise ValueError(
@@ -293,6 +347,23 @@ class GateConfig:
         override_log_interval, _ = _parse_float(
             env, "LLAMA_GATE_OVERRIDE_LOG_INTERVAL", cls.override_log_interval
         )
+        max_background = (
+            parse_optional_int(env["LLAMA_GATE_MAX_BACKGROUND"], key="LLAMA_GATE_MAX_BACKGROUND")
+            if "LLAMA_GATE_MAX_BACKGROUND" in env
+            else cls.max_background
+        )
+        background_reserve_slots, _ = _parse_int(
+            env, "LLAMA_GATE_BACKGROUND_RESERVE_SLOTS", cls.background_reserve_slots
+        )
+        background_queue_timeout = (
+            parse_optional_nonneg_float(
+                env["LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT"],
+                key="LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT",
+            )
+            if "LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT" in env
+            else cls.background_queue_timeout
+        )
+        peer_slots_url = env.get("LLAMA_GATE_PEER_SLOTS_URL", cls.peer_slots_url)
 
         return cls(
             upstream_url=upstream_url,
@@ -326,4 +397,8 @@ class GateConfig:
             default_n_ctx=default_n_ctx,
             queue_poll_interval=queue_poll_interval,
             override_log_interval=override_log_interval,
+            max_background=max_background,
+            background_reserve_slots=background_reserve_slots,
+            background_queue_timeout=background_queue_timeout,
+            peer_slots_url=peer_slots_url,
         )

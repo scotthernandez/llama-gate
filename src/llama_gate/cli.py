@@ -13,6 +13,8 @@ from .config import (
     GateConfig,
     parse_gated_paths,
     parse_optional_float,
+    parse_optional_int,
+    parse_optional_nonneg_float,
 )
 
 
@@ -131,6 +133,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum Retry-After header seconds on HTTP 429 (env: LLAMA_GATE_RETRY_AFTER_MAX, default: 60.0)",
     )
     parser.add_argument(
+        "--max-background",
+        help="Maximum concurrent background-priority requests, or 0/none for unbounded (env: LLAMA_GATE_MAX_BACKGROUND)",
+    )
+    parser.add_argument(
+        "--background-reserve-slots",
+        type=int,
+        help="Interactive small slots reserved away from background traffic (env: LLAMA_GATE_BACKGROUND_RESERVE_SLOTS, default: 0)",
+    )
+    parser.add_argument(
+        "--background-queue-timeout",
+        help="Queue wait timeout in seconds for background-priority requests (0 for fail-fast 429; env: LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--peer-slots-url",
+        help="Optional peer llama-server /slots URL to pause background requests when peer GPU is busy (env: LLAMA_GATE_PEER_SLOTS_URL)",
+    )
+    parser.add_argument(
         "--override-log-interval",
         type=float,
         help="Seconds between periodic override audit logs, 0 disables (env: LLAMA_GATE_OVERRIDE_LOG_INTERVAL, default: 86400)",
@@ -208,6 +227,18 @@ def apply_cli_overrides(config: GateConfig, args: argparse.Namespace) -> GateCon
         updates["retry_after_max"] = args.retry_after_max
     if args.override_log_interval is not None:
         updates["override_log_interval"] = args.override_log_interval
+    if args.max_background is not None:
+        updates["max_background"] = parse_optional_int(
+            args.max_background, key="--max-background"
+        )
+    if args.background_reserve_slots is not None:
+        updates["background_reserve_slots"] = args.background_reserve_slots
+    if args.background_queue_timeout is not None:
+        updates["background_queue_timeout"] = parse_optional_nonneg_float(
+            args.background_queue_timeout, key="--background-queue-timeout"
+        )
+    if args.peer_slots_url is not None:
+        updates["peer_slots_url"] = args.peer_slots_url
     if args.log_level is not None:
         updates["log_level"] = args.log_level
     if args.http_log_level is not None:

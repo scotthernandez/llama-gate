@@ -287,6 +287,62 @@ class TestConfigAndCLI(unittest.TestCase):
             any(isinstance(f, HealthCheckAccessFilter) for f in access_logger.filters)
         )
 
+    def test_background_and_peer_slots_config_env_cli_and_validation(self) -> None:
+        cfg_env = GateConfig.from_env(
+            {
+                "LLAMA_GATE_MAX_BACKGROUND": "1",
+                "LLAMA_GATE_BACKGROUND_RESERVE_SLOTS": "2",
+                "LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT": "0.0",
+                "LLAMA_GATE_PEER_SLOTS_URL": "http://127.0.0.1:1235/slots",
+            }
+        )
+        self.assertEqual(cfg_env.max_background, 1)
+        self.assertEqual(cfg_env.background_reserve_slots, 2)
+        self.assertEqual(cfg_env.background_queue_timeout, 0.0)
+        self.assertEqual(cfg_env.peer_slots_url, "http://127.0.0.1:1235/slots")
+
+        cfg_none = GateConfig.from_env(
+            {
+                "LLAMA_GATE_MAX_BACKGROUND": "0",
+                "LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT": "none",
+                "LLAMA_GATE_PEER_SLOTS_URL": "null",
+            }
+        )
+        self.assertIsNone(cfg_none.max_background)
+        self.assertIsNone(cfg_none.background_queue_timeout)
+        self.assertIsNone(cfg_none.peer_slots_url)
+
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "--max-background",
+                "none",
+                "--background-reserve-slots",
+                "3",
+                "--background-queue-timeout",
+                "12.5",
+                "--peer-slots-url",
+                "https://gpu-peer.local:1235/slots",
+            ]
+        )
+        cli_cfg = apply_cli_overrides(cfg_env, args)
+        self.assertIsNone(cli_cfg.max_background)
+        self.assertEqual(cli_cfg.background_reserve_slots, 3)
+        self.assertEqual(cli_cfg.background_queue_timeout, 12.5)
+        self.assertEqual(cli_cfg.peer_slots_url, "https://gpu-peer.local:1235/slots")
+
+        for bad in (
+            {"max_background": 0},
+            {"max_background": -2},
+            {"background_reserve_slots": -1},
+            {"background_queue_timeout": -0.1},
+            {"peer_slots_url": "ftp://127.0.0.1:1235/slots"},
+            {"peer_slots_url": "http://"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    GateConfig(**bad)
+
 
 if __name__ == "__main__":
     unittest.main()

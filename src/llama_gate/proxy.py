@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
@@ -42,7 +43,7 @@ GATED_COMPLETION_PATHS: tuple[str, ...] = DEFAULT_GATED_PATHS
 
 
 def filter_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
-    """Strip hop-by-hop headers and any header names nominated in ``Connection``."""
+    """Strip hop-by-hop headers, x-llama-gate-* control headers, and headers nominated in ``Connection``."""
     raw_pairs = list(headers)
     dynamic_connection_headers: set[str] = set()
     for name, value in raw_pairs:
@@ -53,7 +54,11 @@ def filter_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
                     dynamic_connection_headers.add(cleaned)
 
     blocked = HOP_BY_HOP_HEADERS | dynamic_connection_headers
-    return {name: value for name, value in raw_pairs if name.lower() not in blocked}
+    return {
+        name: value
+        for name, value in raw_pairs
+        if name.lower() not in blocked and not name.lower().startswith("x-llama-gate-")
+    }
 
 
 def _target_path(request: Request) -> str:
@@ -154,6 +159,8 @@ def create_app(
             resolved_config.upstream_url,
         )
         discovered = await resolved_gate.discover_upstream(client)
+        if resolved_config.peer_slots_url:
+            await resolved_gate.probe_peer_slots(client)
         if not discovered:
             overrides = resolved_gate.active_overrides()
             if overrides:
@@ -301,14 +308,42 @@ def create_app(
         is_streaming = bool(body.get("stream", False))
         tokens = estimate_prompt_tokens(body, chars_per_token=cfg.chars_per_token)
 
+        raw_priority = request.headers.get("x-llama-gate-priority")
+        if raw_priority is None and isinstance(body.get("x_priority"), str):
+            raw_priority = body.get("x_priority")
+        priority = (
+            "background"
+            if isinstance(raw_priority, str) and raw_priority.strip().lower() == "background"
+            else "interactive"
+        )
+
+        req_timeout: float | None = None
+        raw_timeout: object = request.headers.get("x-llama-gate-queue-timeout")
+        if raw_timeout is None and "x_queue_timeout" in body:
+            raw_timeout = body.get("x_queue_timeout")
+        if raw_timeout is not None and not isinstance(raw_timeout, bool):
+            try:
+                parsed_timeout = float(str(raw_timeout).strip())
+                if math.isfinite(parsed_timeout) and parsed_timeout >= 0.0:
+                    req_timeout = parsed_timeout
+            except ValueError:
+                pass
+
+        if "x_priority" in body or "x_queue_timeout" in body:
+            body.pop("x_priority", None)
+            body.pop("x_queue_timeout", None)
+            raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+
         try:
-            await active_gate.acquire(call_id, tokens)
+            await active_gate.acquire(call_id, tokens, timeout=req_timeout, priority=priority)
         except asyncio.TimeoutError:
             retry_after = int(active_gate.calculate_dynamic_retry_after())
+            effective_to = active_gate.effective_queue_timeout(req_timeout, priority=priority)
             logger.warning(
-                "Admission timeout for %s after %.1fs (queue_depth=%d) | Returning 429 with Retry-After: %ds",
+                "Admission timeout for %s after %.1fs (priority=%s, queue_depth=%d) | Returning 429 with Retry-After: %ds",
                 call_id,
-                active_gate.queue_timeout,
+                effective_to,
+                priority,
                 len(active_gate.waiting_queue),
                 retry_after,
             )

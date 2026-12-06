@@ -449,6 +449,142 @@ class TestDynamicAdmissionGate(unittest.IsolatedAsyncioTestCase):
         with self.assertNoLogs("llama-gate", level="INFO"):
             await gate.discover_upstream(client)
 
+    async def test_background_priority_preemption_and_reservation(self) -> None:
+        gate = DynamicAdmissionGate(
+            deep_threshold=50_000,
+            max_parallel_small=4,
+            max_background=1,
+            background_reserve_slots=2,
+            background_queue_timeout=0.0,
+            queue_poll_interval=0.02,
+        )
+        # bg_1 takes 1 slot; bg_slot_ceiling = max(1, 4 - 2) = 2, max_background = 1
+        self.assertFalse(await gate.acquire("bg_1", tokens=500, priority="background"))
+        self.assertEqual(gate.active_background, 1)
+
+        # Second background request hits max_background=1 + background_queue_timeout=0.0 -> fail-fast TimeoutError
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("bg_2", tokens=500, priority="background")
+
+        # Interactive request still enters reserved slots even while bg_1 runs
+        self.assertFalse(await gate.acquire("int_1", tokens=500, priority="interactive"))
+        self.assertFalse(await gate.acquire("int_2", tokens=500, priority="interactive"))
+        self.assertEqual(gate.active_small, 3)
+        await gate.release("bg_1")
+        # Now active_small=2 (int_1, int_2), which equals bg_slot_ceiling=2 -> background blocked
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("bg_3", tokens=500, priority="background")
+        gate.check_invariants()
+
+        # Preemption check: queue bg_wait behind occupied max_parallel_small, then enqueue int_preempt
+        gate2 = DynamicAdmissionGate(
+            deep_threshold=50_000,
+            max_parallel_small=1,
+            max_background=1,
+            queue_timeout=2.0,
+            queue_poll_interval=0.02,
+        )
+        await gate2.acquire("holder", tokens=500)
+        bg_admitted = False
+        int_admitted = False
+
+        async def run_bg() -> None:
+            nonlocal bg_admitted
+            await gate2.acquire("bg_wait", tokens=500, timeout=2.0, priority="background")
+            bg_admitted = True
+
+        async def run_int() -> None:
+            nonlocal int_admitted
+            await gate2.acquire("int_preempt", tokens=500, timeout=2.0, priority="interactive")
+            int_admitted = True
+
+        t_bg = asyncio.create_task(run_bg())
+        await asyncio.sleep(0.02)
+        t_int = asyncio.create_task(run_int())
+        await asyncio.sleep(0.02)
+
+        await gate2.release("holder")
+        await asyncio.sleep(0.03)
+        self.assertTrue(int_admitted)
+        self.assertFalse(bg_admitted)
+
+        await gate2.release("int_preempt")
+        await asyncio.sleep(0.03)
+        self.assertTrue(bg_admitted)
+        self.assertEqual(gate2.active_background, 1)
+
+        await gate2.release("bg_wait")
+        await t_bg
+        await t_int
+        await gate.release("int_1")
+        await gate.release("int_2")
+        gate.check_invariants()
+        gate2.check_invariants()
+
+    async def test_peer_slots_contention_sensor_blocks_background_only(self) -> None:
+        peer_url = "http://127.0.0.1:1235/slots"
+
+        class PeerAwareSlotsClient:
+            def __init__(self) -> None:
+                self.peer_busy = True
+                self.peer_status = 200
+                self.raise_err = False
+
+            async def get(self, url: str, *, timeout: float | None = None) -> MockResponse:
+                del timeout
+                if url == peer_url:
+                    if self.raise_err:
+                        raise RuntimeError("peer unreachable")
+                    if self.peer_status != 200:
+                        return MockResponse(self.peer_status, {})
+                    return MockResponse(200, [{"id": 0, "is_processing": self.peer_busy}])
+                if url == "/slots":
+                    return MockResponse(200, [{"id": i, "is_processing": False} for i in range(4)])
+                return MockResponse(404, {})
+
+        client = PeerAwareSlotsClient()
+        gate = DynamicAdmissionGate(
+            max_parallel_small=4,
+            peer_slots_url=peer_url,
+            queue_poll_interval=0.02,
+        )
+        self.assertTrue(await gate.probe_peer_slots(client))
+        self.assertTrue(gate.peer_busy)
+
+        # Background fails fast with timeout=0.0 while peer is busy; interactive still succeeds
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("bg_blocked", tokens=500, timeout=0.0, priority="background")
+        self.assertFalse(await gate.acquire("int_ok", tokens=500, priority="interactive"))
+        await gate.release("int_ok")
+
+        # Queued background waiter wakes once peer recovers to idle
+        bg_resumed = False
+
+        async def run_bg_wait() -> None:
+            nonlocal bg_resumed
+            await gate.acquire("bg_wait_peer", tokens=500, timeout=2.0, priority="background")
+            bg_resumed = True
+
+        task = asyncio.create_task(run_bg_wait())
+        await asyncio.sleep(0.03)
+        self.assertFalse(bg_resumed)
+
+        client.peer_busy = False
+        await gate.reconcile_active_slots(client)
+        await asyncio.sleep(0.03)
+        self.assertTrue(bg_resumed)
+        self.assertFalse(gate.peer_busy)
+        await gate.release("bg_wait_peer")
+        await task
+
+        # Fail-open when peer /slots probe errors out
+        client.peer_busy = True
+        await gate.probe_peer_slots(client)
+        self.assertTrue(gate.peer_busy)
+        client.raise_err = True
+        self.assertFalse(await gate.probe_peer_slots(client))
+        self.assertFalse(gate.peer_busy)
+
 
 if __name__ == "__main__":
     unittest.main()

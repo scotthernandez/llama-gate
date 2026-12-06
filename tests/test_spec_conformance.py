@@ -98,6 +98,18 @@ SPEC_TRACEABILITY: dict[str, list[tuple[str, str, str]]] = {
             "test_topology_shrink_does_not_preempt_and_blocks_new_small",
         )
     ],
+    "LG-ADM-08": [
+        (
+            "test_gate",
+            "TestDynamicAdmissionGate",
+            "test_background_priority_preemption_and_reservation",
+        ),
+        (
+            "test_proxy",
+            "TestLlamaGateProxy",
+            "test_priority_and_queue_timeout_headers_and_body_stripped",
+        ),
+    ],
     "LG-STR-01": [
         ("test_proxy", "TestLlamaGateProxy", "test_custom_gated_paths"),
         ("test_proxy", "TestLlamaGateProxy", "test_passthrough_and_hop_by_hop_header_stripping"),
@@ -137,6 +149,13 @@ SPEC_TRACEABILITY: dict[str, list[tuple[str, str, str]]] = {
             "TestDynamicAdmissionGate",
             "test_reconciliation_preserves_tracked_in_flight_leases",
         ),
+    ],
+    "LG-OPS-05": [
+        (
+            "test_gate",
+            "TestDynamicAdmissionGate",
+            "test_peer_slots_contention_sensor_blocks_background_only",
+        )
     ],
     "LG-OBS-01": [
         ("test_proxy", "TestLlamaGateProxy", "test_health_endpoint_states"),

@@ -11,6 +11,8 @@ When upstream `llama-server` exposes `/metrics` (enabled via `--metrics` on `lla
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
 | `llama_gate_active_slots` | `gauge` | `mode="small"` \| `"deep"` | Active admitted requests per execution mode. |
+| `llama_gate_active_background_slots` | `gauge` | — | Active admitted requests carrying `background` priority. |
+| `llama_gate_peer_busy` | `gauge` | — | Whether optional `peer_slots_url` reports active processing (`1=busy`, `0=idle`). |
 | `llama_gate_waiting_requests` | `gauge` | — | Number of requests currently waiting in the admission queue. |
 | `llama_gate_requests_total` | `counter` | `mode="small"` \| `"deep"` | Total admitted/attempted requests classified by mode. |
 | `llama_gate_reclaimed_leases_total` | `counter` | — | Leases forcibly reclaimed by the watchdog after exceeding `watchdog_ttl`. |

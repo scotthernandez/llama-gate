@@ -7,6 +7,7 @@
 - **Small / interactive turns (`tokens < deep_threshold`)** run **concurrently** up to `max_parallel_small` slots.
 - **Deep turns (`tokens >= deep_threshold`)** acquire **solitary exclusive access** (all other slots drain before the deep turn runs, and new requests queue until it completes).
 - **FIFO anti-starvation** ensures waiting deep requests are never starved by continuous streams of small requests.
+- **Priority lanes & peer-GPU contention sensing (`v0.2.0`)** allow deferrable jobs (`X-Llama-Gate-Priority: background` or `"x_priority": "background"`) to yield queued slots to interactive requests, respect `--max-background` and `--background-reserve-slots`, fail fast with `--background-queue-timeout 0`, and pause automatically when a peer GPU `/slots` endpoint (`--peer-slots-url`) is busy.
 
 ---
 
@@ -120,6 +121,10 @@ All settings can be configured via environment variables (`LLAMA_GATE_*`) or CLI
 | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `0.38` | Fraction of `n_ctx` used when auto-discovering threshold |
 | `LLAMA_GATE_MAX_SMALL` | `--max-small` | Auto (`/slots` count) or `2` | Maximum concurrent small requests |
 | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `20.0` | Queue wait timeout (seconds) before returning `429` |
+| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `None` | Concurrency cap for `background`-priority requests |
+| `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `0` | Small slots reserved exclusively for interactive turns |
+| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `None` | Queue timeout override for `background` lane (`0` = fail-fast `429`) |
+| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `None` | Peer `/slots` URL to pause background work when peer GPU is busy |
 | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `300.0` | Stale lease reclamation TTL (seconds) |
 | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `15.0` | Background `/slots` poll interval (`0` disables) |
 | `LLAMA_GATE_OVERRIDE_LOG_INTERVAL` | `--override-log-interval` | `86400.0` | Periodic override audit reminder interval (`0` disables) |

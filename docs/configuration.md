@@ -36,6 +36,10 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `float` | `20.0` | Maximum seconds a request waits in queue before receiving `HTTP 429`. |
 | `LLAMA_GATE_QUEUE_POLL_INTERVAL` | — | `float` | `1.0` | Maximum condition wait slice (seconds) while checking queue timeout. |
+| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `int \| None` | `None` | Maximum concurrent `background`-priority requests (`0`, `none`, or empty leaves unbounded). |
+| `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `int` | `0` | Number of interactive small slots reserved away from background-priority admission (`>= 0`). |
+| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `float \| None` | `None` | Queue timeout override (seconds) for `background`-priority requests (`0` enables fail-fast `429`). |
+| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `str \| None` | `None` | Optional peer `llama-server` `/slots` URL (`http://`/`https://`); pauses background traffic when any peer slot has `is_processing=true` (fail-open). |
 | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `float` | `300.0` | Maximum lease age in seconds before watchdog reclamation frees the slot. |
 | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `float` | `15.0` | Seconds between background `/slots` discovery & reconciliation probes (`0` disables background loop). |
 | `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `float` | `5.0` | Lower bound (seconds) for dynamic `Retry-After` headers on `429` responses. |

@@ -1,4 +1,4 @@
-# `llama-gate` Specification (`v0.1.0`)
+# `llama-gate` Specification (`v0.2.0`)
 
 This specification defines the configuration contract, normative runtime behavior, and explicit undefined/unmanaged boundaries for `llama-gate`.
 
@@ -56,6 +56,10 @@ This specification defines the configuration contract, normative runtime behavio
 | :--- | :--- | :--- | :--- | :--- |
 | `queue_timeout` | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `20.0` | Float `> 0` (seconds) |
 | `queue_poll_interval` | `LLAMA_GATE_QUEUE_POLL_INTERVAL` | — | `1.0` | Float `> 0` (max condition wait slice in seconds) |
+| `max_background` | `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `None` | `None` (unbounded) or integer `> 0`; `"0"`, `"none"`, `"null"`, `""` parse as `None` |
+| `background_reserve_slots` | `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `0` | Integer `>= 0` (interactive small slots kept clear of background admission) |
+| `background_queue_timeout` | `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `None` | `None` (inherit `queue_timeout`) or float `>= 0` (`0.0` fails fast with HTTP `429`) |
+| `peer_slots_url` | `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `None` | `None` or valid `http://`/`https://` peer `/slots` URL (`""`/`"none"`/`"null"` parse as `None`) |
 | `watchdog_ttl` | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `300.0` | Float `> 0` (seconds) |
 | `reconcile_interval` | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `15.0` | Float `>= 0` (`0` disables periodic loop) |
 | `retry_after_min` | `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `5.0` | Float `> 0` |
@@ -103,6 +107,7 @@ This specification defines the configuration contract, normative runtime behavio
 - **`LG-ADM-05` (Cancellation Cleanup):** Cancelling a queued request removes its entry from `waiting_queue` in `finally:` and calls `cond.notify_all()` so subsequent queued requests cannot stall.
 - **`LG-ADM-06` (Idempotent Release & EMA Update):** `release(call_id)` is strictly idempotent (`False` if already released or reclaimed, never underflowing counters) and updates `turn_duration_ema = (1 - ema_alpha) * ema + ema_alpha * max(ema_min_duration, clock() - lease_t)`.
 - **`LG-ADM-07` (Topology Shrink Non-Preemption):** If `/slots` shrinks `max_parallel_small` while small requests are active, already-admitted leases are not preempted and no *new* small request is admitted while `active_small >= max_parallel_small`.
+- **`LG-ADM-08` (Priority Lanes & Background Slot Reservation):** Requests carrying `X-Llama-Gate-Priority: background` (or JSON `"x_priority": "background"`) enter the background lane; optional `X-Llama-Gate-Queue-Timeout` (or JSON `"x_queue_timeout"`) overrides queue timeout (`>= 0.0`, excluding booleans), and `X-Llama-Gate-*` headers plus `x_priority`/`x_queue_timeout` JSON keys are stripped before forwarding upstream. Queued interactive requests preempt queued background requests. Background admission requires no interactive waiter in `waiting_queue`, `not peer_busy`, `active_background < max_background` (when set), and `active_small < max(1, max_parallel_small - background_reserve_slots)` for small requests (yielding `HTTP 429` immediately when `background_queue_timeout=0.0` and admission is blocked).
 
 ### 3.3 HTTP Proxying & Streaming Lifecycle
 - **`LG-STR-01` (Gated vs. Passthrough Routing):** Only `POST` requests matching `gated_paths` enter admission control; all other methods/paths (`GET /v1/models`, `/props`, `/tokenize`, Web UI assets, etc.) pass through directly to `upstream_url` preserving path and query string.
@@ -115,11 +120,14 @@ This specification defines the configuration contract, normative runtime behavio
 - **`LG-OPS-02` (Startup, Change & Daily Override Auditing):** Whenever `(slots, n_ctx, max_parallel_small, deep_threshold)` changes (including first discovery) and periodically every `override_log_interval` seconds (`86400s` default; `0` disables), explicit overrides are compared against discovered values (`WARNING` on mismatch, `INFO` on match). If `/slots` is unreachable on startup while overrides are active, pending overrides are logged at `INFO`.
 - **`LG-OPS-03` (Watchdog Lease Reclamation):** On every `acquire()` and `reconcile_active_slots()` tick, leases whose monotonic age exceeds `watchdog_ttl` are reclaimed (`metrics_reclaimed_total += 1`, `WARNING` logged, active counter decremented).
 - **`LG-OPS-04` (Idle Physical Reconciliation):** `reconcile_active_slots()` resets leaked `active_small`/`active_deep` counters to `0` (`metrics_reconciliations_total += 1`) iff upstream `/slots` reports zero `is_processing` slots **and** `in_flight` is empty; tracked in-flight leases are never wiped.
+- **`LG-OPS-05` (Peer-GPU Contention Sensor):** When `peer_slots_url` is configured, `probe_peer_slots()` polls that peer `/slots` endpoint at startup and inside `reconcile_active_slots()`, setting `peer_busy = True` whenever any peer slot has `is_processing = True` (blocking background-lane admission without blocking interactive requests) and failing open to `peer_busy = False` on errors or non-`200` responses, waking waiting callers on recovery.
 
 ### 3.5 Observability & Quiet Health Checks
 - **`LG-OBS-01` (`/health` Snapshot & Transition Logging):** `GET /health` probes upstream `/health` (`probe_timeout`), returning `200` (`{"status": "ok", "gate": snapshot, "upstream": "healthy"}` including `discovered` and `overrides`) or `503`. State transitions log `WARNING` (to unhealthy) or `INFO` (recovery to `ok`) once; steady-state probes log at `DEBUG` only.
 - **`LG-OBS-02` (Merged Prometheus `/metrics`):** `GET /metrics` fetches upstream `/metrics` (`probe_timeout`, fail-open) and appends `llama_gate_*` exposition metrics (`text/plain; version=0.0.4; charset=utf-8`):
   - `llama_gate_active_slots` (`mode="small"|"deep"`)
+  - `llama_gate_active_background_slots`
+  - `llama_gate_peer_busy`
   - `llama_gate_waiting_requests`
   - `llama_gate_requests_total` (`mode="small"|"deep"`)
   - `llama_gate_reclaimed_leases_total`
