@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-07
+
+### Added
+- Diagnostic response headers on `HTTP 429` admission rejections: `X-Llama-Gate-Reason`, `X-Llama-Gate-Queue-Depth`, and `X-Llama-Gate-Priority-Applied`, so upstream schedulers (e.g. LiteLLM) can correlate shed events with gate logs without parsing response bodies.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

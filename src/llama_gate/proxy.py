@@ -349,7 +349,12 @@ def create_app(
             )
             return JSONResponse(
                 status_code=429,
-                headers={"Retry-After": str(retry_after)},
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-Llama-Gate-Reason": "admission_timeout",
+                    "X-Llama-Gate-Queue-Depth": str(len(active_gate.waiting_queue)),
+                    "X-Llama-Gate-Priority-Applied": priority,
+                },
                 content={
                     "error": {
                         "message": (
