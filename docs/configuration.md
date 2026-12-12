@@ -24,7 +24,12 @@
 
 | Environment Variable | CLI Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `int` | `50000` (or auto) | Prompt token cutoff (`>=`) requiring solitary exclusive execution. Setting this disables auto-computation from `n_ctx`. |
+| `LLAMA_GATE_TOKEN_BUDGET` | — | `int` | `160000` | In-flight token budget (`> 0`); a request is admitted only when `in_flight_tokens + estimated_tokens <= token_budget`. Basalt proxy-side admission. |
+| `LLAMA_GATE_MIN_CONCURRENCY` | — | `int` | `1` | AIMD concurrency floor (`>= 1`). |
+| `LLAMA_GATE_MAX_CONCURRENCY` | — | `int` | `4` | AIMD concurrency ceiling (`>= 1`, `>= min_concurrency`). |
+| `LLAMA_GATE_ITL_CEILING_S` | — | `float` | `0.035` | Inter-token latency ceiling (seconds, `> 0`) for AIMD growth. |
+| `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `int` | `8000` | Requests estimated below this token count bypass budget checks (`>= 0`). |
+| `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `int` | `50000` (or auto) | **Deprecated** (`/slots`-derived; unused under Basalt admission). Prompt token cutoff (`>=`) requiring solitary exclusive execution. Setting this disables auto-computation from `n_ctx`. |
 | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `float` | `0.38` | Context ratio (`(0.0, 1.0]`) used to derive `deep_threshold = int(n_ctx * ratio)` during `/slots` discovery. |
 | `LLAMA_GATE_MAX_SMALL` | `--max-small` | `int` | `2` (or auto) | Maximum concurrent small requests (`> 0`). Setting this disables auto-sizing from `/slots`. |
 | `LLAMA_GATE_DEFAULT_N_CTX` | — | `int` | `131072` | Fallback context size used if `/slots` omits `n_ctx`. |

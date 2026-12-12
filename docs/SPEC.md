@@ -42,7 +42,12 @@ This specification defines the configuration contract, normative runtime behavio
 
 | Parameter (`GateConfig`) | Env Var | CLI Flag | Default | Validation Constraint |
 | :--- | :--- | :--- | :--- | :--- |
-| `deep_threshold` | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `50000` (or auto) | Integer `> 0` |
+| `token_budget` | `LLAMA_GATE_TOKEN_BUDGET` | — | `160000` | Integer `> 0` (in-flight token budget; Basalt proxy-side admission) |
+| `min_concurrency` | `LLAMA_GATE_MIN_CONCURRENCY` | — | `1` | Integer `>= 1` (AIMD concurrency floor) |
+| `max_concurrency` | `LLAMA_GATE_MAX_CONCURRENCY` | — | `4` | Integer `>= 1` and `>= min_concurrency` (AIMD concurrency ceiling) |
+| `itl_ceiling_s` | `LLAMA_GATE_ITL_CEILING_S` | — | `0.035` | Float `> 0` (inter-token latency ceiling in seconds for AIMD growth) |
+| `fast_lane_max_tokens` | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `8000` | Integer `>= 0` (requests estimated below this bypass budget checks) |
+| `deep_threshold` | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `50000` (or auto) | Integer `> 0` — **deprecated** (`/slots`-derived; unused under Basalt admission) |
 | `deep_threshold_explicit` | — | — | `False` | Boolean; `True` when `LLAMA_GATE_DEEP_THRESHOLD` or `--deep-threshold` is supplied |
 | `deep_threshold_ratio` | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `0.38` | Float in `(0.0, 1.0]` |
 | `max_parallel_small` | `LLAMA_GATE_MAX_SMALL` | `--max-small` | `2` (or auto) | Integer `> 0` |

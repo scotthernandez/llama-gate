@@ -27,6 +27,49 @@ class TestConfigAndCLI(unittest.TestCase):
         self.assertFalse(cfg.deep_threshold_explicit)
         self.assertFalse(cfg.max_small_explicit)
 
+    def test_basalt_admission_defaults(self) -> None:
+        cfg = GateConfig.from_env({})
+        self.assertEqual(cfg.token_budget, 160_000)
+        self.assertEqual(cfg.min_concurrency, 1)
+        self.assertEqual(cfg.max_concurrency, 4)
+        self.assertEqual(cfg.itl_ceiling_s, 0.035)
+        self.assertEqual(cfg.fast_lane_max_tokens, 8_000)
+        self.assertEqual(cfg.upstream_url, "http://127.0.0.1:1235")
+
+    def test_basalt_admission_env_parsing(self) -> None:
+        cfg = GateConfig.from_env(
+            {
+                "LLAMA_GATE_TOKEN_BUDGET": "120000",
+                "LLAMA_GATE_MIN_CONCURRENCY": "2",
+                "LLAMA_GATE_MAX_CONCURRENCY": "8",
+                "LLAMA_GATE_ITL_CEILING_S": "0.05",
+                "LLAMA_GATE_FAST_LANE_MAX_TOKENS": "4096",
+            }
+        )
+        self.assertEqual(cfg.token_budget, 120_000)
+        self.assertEqual(cfg.min_concurrency, 2)
+        self.assertEqual(cfg.max_concurrency, 8)
+        self.assertEqual(cfg.itl_ceiling_s, 0.05)
+        self.assertEqual(cfg.fast_lane_max_tokens, 4_096)
+
+    def test_basalt_admission_validation(self) -> None:
+        with self.assertRaisesRegex(ValueError, "token_budget"):
+            GateConfig(token_budget=0)
+        with self.assertRaisesRegex(ValueError, "min_concurrency"):
+            GateConfig(min_concurrency=0)
+        with self.assertRaisesRegex(ValueError, "max_concurrency"):
+            GateConfig(max_concurrency=0)
+        with self.assertRaisesRegex(ValueError, "min_concurrency"):
+            GateConfig(min_concurrency=5, max_concurrency=4)
+        with self.assertRaisesRegex(ValueError, "itl_ceiling_s"):
+            GateConfig(itl_ceiling_s=0.0)
+        with self.assertRaisesRegex(ValueError, "fast_lane_max_tokens"):
+            GateConfig(fast_lane_max_tokens=-1)
+        with self.assertRaisesRegex(ValueError, "LLAMA_GATE_TOKEN_BUDGET"):
+            GateConfig.from_env({"LLAMA_GATE_TOKEN_BUDGET": "abc"})
+        with self.assertRaisesRegex(ValueError, "LLAMA_GATE_ITL_CEILING_S"):
+            GateConfig.from_env({"LLAMA_GATE_ITL_CEILING_S": "fast"})
+
     def test_from_env_parses_values_and_explicit_flags(self) -> None:
         cfg = GateConfig.from_env(
             {

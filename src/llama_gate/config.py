@@ -21,6 +21,30 @@ RESERVED_PATHS: frozenset[str] = frozenset({"/health", "/metrics", "/slots"})
 _TRUE_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_BOOL_VALUES = frozenset({"0", "false", "no", "off"})
 
+# Fields derived from llama-server ``/slots`` topology discovery. Basalt exposes no
+# ``/slots`` endpoint, so these settings are DEPRECATED and unused under the new
+# proxy-side admission model; they are kept loadable for one release and will be
+# removed outright in the /slots-removal task (see basalt-qwen4-nvfp4-migration.md,
+# Phase 3). Do not add new consumers.
+DEPRECATED_SLOT_DERIVED_FIELDS: frozenset[str] = frozenset(
+    {
+        "deep_threshold",
+        "deep_threshold_explicit",
+        "deep_threshold_ratio",
+        "max_parallel_small",
+        "max_small_explicit",
+        "default_n_ctx",
+        "reconcile_interval",
+        "queue_poll_interval",
+        "discovery_timeout",
+        "peer_slots_url",
+        "override_log_interval",
+        "max_background",
+        "background_reserve_slots",
+        "background_queue_timeout",
+    }
+)
+
 
 def _parse_int(environ: Mapping[str, str], key: str, default: int) -> tuple[int, bool]:
     if key not in environ:
@@ -105,6 +129,13 @@ class GateConfig:
     upstream_url: str = "http://127.0.0.1:1235"
     host: str = "127.0.0.1"
     port: int = 1233
+    # --- Basalt proxy-side admission keys (v0.3.0+) ---
+    token_budget: int = 160_000
+    min_concurrency: int = 1
+    max_concurrency: int = 4
+    itl_ceiling_s: float = 0.035
+    fast_lane_max_tokens: int = 8_000
+    # --- DEPRECATED /slots-derived settings (kept loadable; removal pending) ---
     deep_threshold: int = 50_000
     deep_threshold_explicit: bool = False
     deep_threshold_ratio: float = 0.38
@@ -156,6 +187,29 @@ class GateConfig:
 
         if not (1 <= self.port <= 65535):
             raise ValueError(f"port must be between 1 and 65535, got {self.port}")
+
+        if self.token_budget <= 0:
+            raise ValueError(f"token_budget must be > 0, got {self.token_budget}")
+
+        if self.min_concurrency < 1:
+            raise ValueError(f"min_concurrency must be >= 1, got {self.min_concurrency}")
+
+        if self.max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be >= 1, got {self.max_concurrency}")
+
+        if self.min_concurrency > self.max_concurrency:
+            raise ValueError(
+                f"min_concurrency ({self.min_concurrency}) must be <= "
+                f"max_concurrency ({self.max_concurrency})"
+            )
+
+        if self.itl_ceiling_s <= 0:
+            raise ValueError(f"itl_ceiling_s must be > 0, got {self.itl_ceiling_s}")
+
+        if self.fast_lane_max_tokens < 0:
+            raise ValueError(
+                f"fast_lane_max_tokens must be >= 0, got {self.fast_lane_max_tokens}"
+            )
 
         if self.deep_threshold <= 0:
             raise ValueError(f"deep_threshold must be > 0, got {self.deep_threshold}")
@@ -293,6 +347,13 @@ class GateConfig:
         upstream_url = env.get("LLAMA_GATE_UPSTREAM_URL", cls.upstream_url)
         host = env.get("LLAMA_GATE_HOST", cls.host)
         port, _ = _parse_int(env, "LLAMA_GATE_PORT", cls.port)
+        token_budget, _ = _parse_int(env, "LLAMA_GATE_TOKEN_BUDGET", cls.token_budget)
+        min_concurrency, _ = _parse_int(env, "LLAMA_GATE_MIN_CONCURRENCY", cls.min_concurrency)
+        max_concurrency, _ = _parse_int(env, "LLAMA_GATE_MAX_CONCURRENCY", cls.max_concurrency)
+        itl_ceiling_s, _ = _parse_float(env, "LLAMA_GATE_ITL_CEILING_S", cls.itl_ceiling_s)
+        fast_lane_max_tokens, _ = _parse_int(
+            env, "LLAMA_GATE_FAST_LANE_MAX_TOKENS", cls.fast_lane_max_tokens
+        )
         deep_threshold, deep_explicit = _parse_int(
             env, "LLAMA_GATE_DEEP_THRESHOLD", cls.deep_threshold
         )
@@ -369,6 +430,11 @@ class GateConfig:
             upstream_url=upstream_url,
             host=host,
             port=port,
+            token_budget=token_budget,
+            min_concurrency=min_concurrency,
+            max_concurrency=max_concurrency,
+            itl_ceiling_s=itl_ceiling_s,
+            fast_lane_max_tokens=fast_lane_max_tokens,
             deep_threshold=deep_threshold,
             deep_threshold_explicit=deep_explicit,
             deep_threshold_ratio=deep_threshold_ratio,
