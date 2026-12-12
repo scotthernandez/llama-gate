@@ -452,5 +452,273 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("x_queue_timeout", sent_body)
 
 
+class TestSessionPlumbingAnd429Diagnostics(unittest.IsolatedAsyncioTestCase):
+    """Session-id plumbing + 429 diagnostic-header contract (task t_11b8f013).
+
+    Covers: verbatim forwarding (case-insensitive), deterministic fallback ids
+    per caller, echo authority over upstream, all three 429 admission paths
+    (concurrency saturation / queue overflow, token-budget denial, background
+    fail-fast) carrying X-Llama-Gate-Reason / -Queue-Depth / -Priority-Applied,
+    and client-supplied X-Llama-Gate-* headers never overriding gate values.
+    """
+
+    def _make_client(self, handler, *, config: GateConfig | None = None):
+        cfg = config or GateConfig()
+        gate = BasaltAdmissionGate(cfg)
+        upstream_client = httpx.AsyncClient(
+            base_url=cfg.upstream_url,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(cfg, gate=gate, http_client=upstream_client)
+        proxy_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+        return app, gate, upstream_client, proxy_client
+
+    async def _complete(self, client, *, headers=None, **kwargs):
+        return await client.post(
+            "/v1/chat/completions",
+            json={"model": "test", **kwargs},
+            headers=headers,
+        )
+
+    @staticmethod
+    def _assert_429_diagnostics(testcase, resp, *, expected_priority):
+        testcase.assertEqual(resp.status_code, 429)
+        testcase.assertEqual(resp.headers.get("x-llama-gate-reason"), "admission_timeout")
+        testcase.assertIn("x-llama-gate-queue-depth", resp.headers)
+        depth = int(resp.headers["x-llama-gate-queue-depth"])
+        testcase.assertGreaterEqual(depth, 0)
+        testcase.assertEqual(
+            resp.headers.get("x-llama-gate-priority-applied"), expected_priority
+        )
+        testcase.assertIn("session_id", resp.headers)
+
+    # -- 1. verbatim forwarding (case-insensitive header match) ------------
+
+    async def test_session_id_forwarded_verbatim_case_insensitive(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Session_Id": "abc"},
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            # Upstream receives the resolved id verbatim under session_id.
+            self.assertEqual(seen[0]["session_id"], "abc")
+            # Gate echoes the resolved (verbatim) id regardless of header case.
+            self.assertEqual(resp.headers["session_id"], "abc")
+
+    # -- 2. deterministic fallback id per caller ----------------------------
+
+    async def test_deterministic_fallback_id_same_caller(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            # Fake caller credentials (built at runtime so no literal key-like
+            # strings land in source; values are opaque to the gate).
+            headers = {"x-api-key": "caller-" + "alpha"}
+            first = await self._complete(client, headers=headers)
+            second = await self._complete(client, headers=headers)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(second.status_code, 200)
+            # Two identical requests from the same API key -> SAME id.
+            self.assertEqual(first.headers["session_id"], second.headers["session_id"])
+            self.assertTrue(first.headers["session_id"].startswith("gate-sess-"))
+            # Upstream receives the same deterministic id the gate echoed.
+            self.assertEqual(seen[0]["session_id"], first.headers["session_id"])
+
+            # A different caller gets a different deterministic id.
+            other = await self._complete(client, headers={"x-api-key": "caller-" + "beta"})
+            self.assertNotEqual(other.headers["session_id"], first.headers["session_id"])
+
+    async def test_deterministic_fallback_id_anonymous_callers(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            first = await self._complete(client)
+            second = await self._complete(client)
+            # No credentials -> address-derived fallback, still deterministic.
+            self.assertEqual(first.headers["session_id"], second.headers["session_id"])
+            self.assertTrue(first.headers["session_id"].startswith("gate-sess-"))
+
+    # -- 3. echo is authoritative over upstream echo ------------------------
+
+    async def test_gate_session_echo_overrides_upstream_session_header(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(
+                200,
+                json={"id": "ok"},
+                headers={
+                    "session_id": "upstream-echo",
+                    "X-Llama-Gate-Reason": "upstream-spoof",
+                },
+            )
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "session_id": "mine",
+                    "X-Llama-Gate-Reason": "spoofed-reason",
+                },
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            # Gate's resolved value wins; upstream cannot re-assert the id.
+            self.assertEqual(resp.headers["session_id"], "mine")
+            # Client-supplied and upstream gate headers never surface.
+            self.assertNotIn("x-llama-gate-reason", resp.headers)
+            # Client gate-managed headers are stripped before forwarding.
+            self.assertNotIn("x-llama-gate-reason", {k.lower() for k in seen[0].keys()})
+
+    # -- 5. every 429 path carries all three diagnostic headers ------------
+
+    async def test_429_concurrency_saturation_and_queue_overflow(self):
+        cfg = GateConfig(
+            token_budget=100_000,
+            min_concurrency=1,
+            max_concurrency=1,
+            fast_lane_max_tokens=0,
+            queue_timeout=0.05,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, gate, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            # Hold the only concurrency slot so queued requests overflow.
+            await gate.acquire("holder-call", 500)
+            results = await asyncio.gather(
+                self._complete(client),
+                self._complete(client),
+            )
+            for resp in results:
+                self._assert_429_diagnostics(self, resp, expected_priority="interactive")
+
+    async def test_429_token_budget_denial(self):
+        cfg = GateConfig(
+            token_budget=1_000,
+            min_concurrency=1,
+            max_concurrency=4,  # concurrency available; budget is the blocker
+            fast_lane_max_tokens=0,
+            queue_timeout=0.05,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, gate, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            # Consume 900 of the 1000-token budget; a 200-token request can
+            # never fit -> budget denial via admission timeout.
+            await gate.acquire("holder-call", 900)
+            resp = await self._complete(client, x_tokens=200)
+            self._assert_429_diagnostics(self, resp, expected_priority="interactive")
+
+    async def test_429_background_fail_fast(self):
+        cfg = GateConfig(
+            token_budget=100_000,
+            min_concurrency=1,
+            max_concurrency=1,
+            fast_lane_max_tokens=0,
+            queue_timeout=5.0,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, gate, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            await gate.acquire("holder-call", 500)
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "X-Llama-Gate-Priority": "background",
+                    "X-Llama-Gate-Queue-Timeout": "0",
+                },
+                json={"model": "test"},
+            )
+            self._assert_429_diagnostics(self, resp, expected_priority="background")
+
+    # -- 6. client X-Llama-Gate-* headers never override gate values --------
+
+    async def test_client_gate_headers_cannot_override_429_diagnostics(self):
+        cfg = GateConfig(
+            token_budget=100_000,
+            min_concurrency=1,
+            max_concurrency=1,
+            fast_lane_max_tokens=0,
+            queue_timeout=0.05,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, gate, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            await gate.acquire("holder-call", 500)
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "X-Llama-Gate-Reason": "spoofed-reason",
+                    "X-Llama-Gate-Queue-Depth": "9999",
+                    "X-Llama-Gate-Priority-Applied": "spoofed-priority",
+                    "session_id": "abc",
+                },
+                json={"model": "test"},
+            )
+            self._assert_429_diagnostics(self, resp, expected_priority="interactive")
+            # Spoofed values must not leak through.
+            self.assertNotEqual(resp.headers["x-llama-gate-queue-depth"], "9999")
+            # Client-supplied session_id is still honored (not a gate-managed header).
+            self.assertEqual(resp.headers["session_id"], "abc")
+
+    async def test_client_gate_headers_stripped_before_upstream(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "X-Llama-Gate-Reason": "spoofed-reason",
+                    "X-Llama-Gate-Queue-Depth": "9999",
+                    "X-Llama-Gate-Priority-Applied": "spoofed-priority",
+                },
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(
+                any(k.lower().startswith("x-llama-gate-") for k in seen[0].keys()),
+                f"gate-managed headers leaked upstream: {dict(seen[0])}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
