@@ -1,4 +1,4 @@
-"""FastAPI reverse proxy integrating DynamicAdmissionGate with upstream llama-server."""
+"""FastAPI reverse proxy integrating BasaltAdmissionGate with upstream llama-server."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .config import DEFAULT_GATED_PATHS, GateConfig
-from .gate import DynamicAdmissionGate
+from .gate import BasaltAdmissionGate
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_gate_metrics
 from .tokens import estimate_prompt_tokens
 
@@ -126,30 +127,22 @@ def _bad_gateway_response(exc: Exception) -> JSONResponse:
     )
 
 
-async def _background_reconciliation(
-    gate: DynamicAdmissionGate,
-    client: httpx.AsyncClient,
-    interval: float,
-) -> None:
-    """Periodically refresh upstream topology and reconcile gate state against ``/slots``."""
-    while True:
-        try:
-            await asyncio.sleep(interval)
-            await gate.discover_upstream(client)
-            await gate.reconcile_active_slots(client)
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            logger.debug("Background reconciliation tick exception: %s", exc)
+def _dynamic_retry_after(gate: BasaltAdmissionGate, base: float = 1.0) -> int:
+    """Estimate seconds until capacity likely frees up (budget pressure + queue depth)."""
+    budget_pressure = gate.in_flight_tokens / max(gate.config.token_budget, 1)
+    queue_depth = len(gate.waiting_queue)
+    return max(1, int(base * (1.0 + budget_pressure + queue_depth * 0.5)))
 
 
 async def _stream_upstream_response(
     upstream_resp: httpx.Response,
-    gate: DynamicAdmissionGate,
+    gate: BasaltAdmissionGate,
     call_id: str,
     request: Request,
+    stream_started_at: float,
 ) -> AsyncGenerator[bytes, None]:
-    """Stream chunks from an open upstream response and release the gate slot on exit."""
+    """Stream chunks from an open upstream response, feeding ITL telemetry to the gate."""
+    first_chunk_at: float | None = None
     try:
         async for chunk in upstream_resp.aiter_bytes():
             if await request.is_disconnected():
@@ -157,6 +150,11 @@ async def _stream_upstream_response(
                     "Client disconnected mid-stream for %s; aborting upstream stream", call_id
                 )
                 break
+            now = time.monotonic()
+            if first_chunk_at is None:
+                first_chunk_at = now
+            else:
+                gate.record_token(call_id)
             yield chunk
     except httpx.HTTPError as exc:
         logger.warning("Upstream HTTP stream interrupted for %s: %s", call_id, exc)
@@ -165,19 +163,20 @@ async def _stream_upstream_response(
         raise
     finally:
         await upstream_resp.aclose()
-        await gate.release(call_id)
+        ttft = (first_chunk_at - stream_started_at) if first_chunk_at is not None else None
+        await gate.release(call_id, ttft=ttft)
 
 
 def create_app(
     config: GateConfig | None = None,
     *,
-    gate: DynamicAdmissionGate | None = None,
+    gate: BasaltAdmissionGate | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Construct and configure the FastAPI reverse proxy application."""
     resolved_config = config or GateConfig.from_env()
     resolved_config.validate()
-    resolved_gate = gate or DynamicAdmissionGate.from_config(resolved_config)
+    resolved_gate = gate or BasaltAdmissionGate(resolved_config)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -204,39 +203,12 @@ def create_app(
             resolved_config.port,
             resolved_config.upstream_url,
         )
-        discovered = await resolved_gate.discover_upstream(client)
-        if resolved_config.peer_slots_url:
-            await resolved_gate.probe_peer_slots(client)
-        if not discovered:
-            overrides = resolved_gate.active_overrides()
-            if overrides:
-                pinned = ", ".join(
-                    f"{name}={info['configured']}" for name, info in overrides.items()
-                )
-                logger.info(
-                    "Startup upstream /slots discovery unavailable; active explicit overrides pending comparison: %s",
-                    pinned,
-                )
-
-        reconcile_task: asyncio.Task[None] | None = None
-        if resolved_config.reconcile_interval > 0:
-            reconcile_task = asyncio.create_task(
-                _background_reconciliation(
-                    resolved_gate,
-                    client,
-                    resolved_config.reconcile_interval,
-                )
-            )
+        await resolved_gate.start()
 
         try:
             yield
         finally:
-            if reconcile_task is not None:
-                reconcile_task.cancel()
-                try:
-                    await reconcile_task
-                except asyncio.CancelledError:
-                    pass
+            await resolved_gate.stop()
             if app.state.owns_http_client and app.state.http_client is not None:
                 await app.state.http_client.aclose()
                 app.state.http_client = None
@@ -271,7 +243,7 @@ def create_app(
     async def health_check(request: Request) -> Response:
         """Active health probe for load balancers. Fails fast if upstream is down."""
         client: httpx.AsyncClient | None = request.app.state.http_client
-        active_gate: DynamicAdmissionGate = request.app.state.gate
+        active_gate: BasaltAdmissionGate = request.app.state.gate
         cfg: GateConfig = request.app.state.config
         if client is None:
             return JSONResponse(status_code=503, content={"status": "starting"})
@@ -303,7 +275,7 @@ def create_app(
     async def prometheus_metrics(request: Request) -> Response:
         """Serve upstream Prometheus metrics merged with llama-gate admission metrics."""
         client: httpx.AsyncClient | None = request.app.state.http_client
-        active_gate: DynamicAdmissionGate = request.app.state.gate
+        active_gate: BasaltAdmissionGate = request.app.state.gate
         cfg: GateConfig = request.app.state.config
         upstream_metrics = ""
         if client is not None:
@@ -337,7 +309,7 @@ def create_app(
     async def handle_completions(request: Request) -> Response:
         """Admit an inference request under token-length rules and proxy to upstream."""
         client: httpx.AsyncClient | None = request.app.state.http_client
-        active_gate: DynamicAdmissionGate = request.app.state.gate
+        active_gate: BasaltAdmissionGate = request.app.state.gate
         cfg: GateConfig = request.app.state.config
 
         if client is None:
@@ -381,10 +353,15 @@ def create_app(
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
         try:
-            await active_gate.acquire(call_id, tokens, timeout=req_timeout, priority=priority)
+            await active_gate.acquire(
+                call_id,
+                tokens,
+                is_background=(priority == "background"),
+                queue_timeout=req_timeout,
+            )
         except asyncio.TimeoutError:
-            retry_after = int(active_gate.calculate_dynamic_retry_after())
-            effective_to = active_gate.effective_queue_timeout(req_timeout, priority=priority)
+            retry_after = _dynamic_retry_after(active_gate)
+            effective_to = req_timeout if req_timeout is not None else active_gate.config.queue_timeout
             logger.warning(
                 "Admission timeout for %s after %.1fs (priority=%s, queue_depth=%d) | Returning 429 with Retry-After: %ds",
                 call_id,
@@ -404,8 +381,8 @@ def create_app(
                 content={
                     "error": {
                         "message": (
-                            f"All {active_gate.max_parallel_small} model execution slots are "
-                            "currently busy. Dynamic retry-after calculated."
+                            "Admission queue saturated (token budget or concurrency limit "
+                            "reached). Dynamic retry-after calculated."
                         ),
                         "type": "rate_limit_error",
                         "code": 429,
@@ -427,6 +404,7 @@ def create_app(
                     headers=forward_headers,
                     content=raw_body,
                 )
+                stream_started_at = time.monotonic()
                 upstream_resp = await client.send(upstream_req, stream=True)
             except httpx.HTTPError as exc:
                 await active_gate.release(call_id)
@@ -447,7 +425,9 @@ def create_app(
                 resp_headers.setdefault("X-Accel-Buffering", "no")
 
             return StreamingResponse(
-                _stream_upstream_response(upstream_resp, active_gate, call_id, request),
+                _stream_upstream_response(
+                    upstream_resp, active_gate, call_id, request, stream_started_at
+                ),
                 status_code=upstream_resp.status_code,
                 headers=resp_headers,
                 media_type=content_type or "text/event-stream",

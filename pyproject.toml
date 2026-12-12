@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llama-gate"
-version = "0.2.1"
+version = "0.3.0"
 description = "Token-budget dynamic admission controller and reverse proxy for llama.cpp (llama-server)"
 readme = "README.md"
 authors = [{ name = "Scott Hernandez", email = "skot@scotthernandez.com" }]

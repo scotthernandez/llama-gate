@@ -2,49 +2,50 @@
 
 from __future__ import annotations
 
-from .gate import DynamicAdmissionGate
+from .gate import BasaltAdmissionGate
 
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
-def render_gate_metrics(gate: DynamicAdmissionGate, upstream_metrics: str = "") -> str:
+def render_gate_metrics(gate: BasaltAdmissionGate, upstream_metrics: str = "") -> str:
     """Render llama-gate Prometheus metrics, optionally prefixed by upstream metrics."""
     lines = [
-        "# HELP llama_gate_active_slots Number of active slots currently admitted.",
-        "# TYPE llama_gate_active_slots gauge",
-        f'llama_gate_active_slots{{mode="small"}} {gate.active_small}',
-        f'llama_gate_active_slots{{mode="deep"}} {gate.active_deep}',
-        "# HELP llama_gate_active_background_slots Number of active background-priority slots currently admitted.",
-        "# TYPE llama_gate_active_background_slots gauge",
-        f"llama_gate_active_background_slots {gate.active_background}",
-        "# HELP llama_gate_peer_busy Whether optional peer GPU /slots monitor reports active processing (1=busy, 0=idle).",
-        "# TYPE llama_gate_peer_busy gauge",
-        f"llama_gate_peer_busy {1 if gate.peer_busy else 0}",
+        "# HELP llama_gate_in_flight_tokens Total estimated tokens currently admitted.",
+        "# TYPE llama_gate_in_flight_tokens gauge",
+        f"llama_gate_in_flight_tokens {gate.in_flight_tokens}",
+        "# HELP llama_gate_token_budget Configured token budget for concurrent admission.",
+        "# TYPE llama_gate_token_budget gauge",
+        f"llama_gate_token_budget {gate.config.token_budget}",
+        "# HELP llama_gate_in_flight_leases Number of requests currently admitted (leases held).",
+        "# TYPE llama_gate_in_flight_leases gauge",
+        f"llama_gate_in_flight_leases {len(gate.in_flight_leases)}",
+        "# HELP llama_gate_current_concurrency Current AIMD concurrency limit.",
+        "# TYPE llama_gate_current_concurrency gauge",
+        f"llama_gate_current_concurrency {gate.current_concurrency}",
+        "# HELP llama_gate_min_concurrency Lower bound of the AIMD concurrency range.",
+        "# TYPE llama_gate_min_concurrency gauge",
+        f"llama_gate_min_concurrency {gate.config.min_concurrency}",
+        "# HELP llama_gate_max_concurrency Upper bound of the AIMD concurrency range.",
+        "# TYPE llama_gate_max_concurrency gauge",
+        f"llama_gate_max_concurrency {gate.config.max_concurrency}",
+        "# HELP llama_gate_itl_ceiling_seconds Inter-token latency ceiling for AIMD growth.",
+        "# TYPE llama_gate_itl_ceiling_seconds gauge",
+        f"llama_gate_itl_ceiling_seconds {gate.config.itl_ceiling_s}",
+        "# HELP llama_gate_last_itl_sample_seconds Most recent measured inter-token latency sample.",
+        "# TYPE llama_gate_last_itl_sample_seconds gauge",
+        f"llama_gate_last_itl_sample_seconds {gate.last_itl_sample if gate.last_itl_sample is not None else 0}",
         "# HELP llama_gate_waiting_requests Number of requests currently queued in gate.",
         "# TYPE llama_gate_waiting_requests gauge",
         f"llama_gate_waiting_requests {len(gate.waiting_queue)}",
         "# HELP llama_gate_requests_total Total number of admission requests received.",
         "# TYPE llama_gate_requests_total counter",
-        f'llama_gate_requests_total{{mode="small"}} {gate.metrics_requests_total["small"]}',
-        f'llama_gate_requests_total{{mode="deep"}} {gate.metrics_requests_total["deep"]}',
-        "# HELP llama_gate_reclaimed_leases_total Total slot leases forcibly reclaimed by watchdog.",
+        f"llama_gate_requests_total {gate.metrics_requests_total}",
+        "# HELP llama_gate_reclaimed_leases_total Total leases forcibly reclaimed by watchdog.",
         "# TYPE llama_gate_reclaimed_leases_total counter",
         f"llama_gate_reclaimed_leases_total {gate.metrics_reclaimed_total}",
         "# HELP llama_gate_queue_timeouts_total Total requests that timed out waiting in admission queue.",
         "# TYPE llama_gate_queue_timeouts_total counter",
         f"llama_gate_queue_timeouts_total {gate.metrics_timeouts_total}",
-        "# HELP llama_gate_reconciliations_total Total state resets triggered by physical /slots reconciliation.",
-        "# TYPE llama_gate_reconciliations_total counter",
-        f"llama_gate_reconciliations_total {gate.metrics_reconciliations_total}",
-        "# HELP llama_gate_deep_threshold_tokens Active token threshold for solitary deep admission.",
-        "# TYPE llama_gate_deep_threshold_tokens gauge",
-        f"llama_gate_deep_threshold_tokens {gate.deep_threshold}",
-        "# HELP llama_gate_max_parallel_small Active concurrency ceiling for small requests.",
-        "# TYPE llama_gate_max_parallel_small gauge",
-        f"llama_gate_max_parallel_small {gate.max_parallel_small}",
-        "# HELP llama_gate_turn_duration_ema_seconds Exponential moving average of completed turn duration in seconds.",
-        "# TYPE llama_gate_turn_duration_ema_seconds gauge",
-        f"llama_gate_turn_duration_ema_seconds {gate.turn_duration_ema:.3f}",
     ]
     gate_body = "\n".join(lines) + "\n"
     cleaned_upstream = upstream_metrics.strip()

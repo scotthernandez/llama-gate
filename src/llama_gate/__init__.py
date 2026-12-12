@@ -5,18 +5,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .config import GateConfig
-from .gate import DynamicAdmissionGate
+from .gate import BasaltAdmissionGate
 from .tokens import estimate_prompt_tokens
 
 if TYPE_CHECKING:
     from .proxy import create_app
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "GateConfig",
-    "DynamicAdmissionGate",
+    "BasaltAdmissionGate",
     "estimate_prompt_tokens",
     "create_app",
 ]
