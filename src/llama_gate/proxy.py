@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -65,6 +66,51 @@ def _target_path(request: Request) -> str:
     if request.url.query:
         return f"{request.url.path}?{request.url.query}"
     return request.url.path
+
+
+def _fallback_session_id(request: Request) -> str:
+    """Derive a deterministic session id from stable caller attributes.
+
+    Prefers the caller's API credential (``Authorization`` or ``x-api-key``),
+    falling back to the source address. Deterministic per caller so upstream
+    session reuse / KV-cache locality survives across requests.
+    """
+    caller = (
+        request.headers.get("authorization")
+        or request.headers.get("x-api-key")
+        or f"addr:{request.client.host if request.client else 'unknown'}"
+    )
+    digest = hashlib.sha256(caller.encode("utf-8")).hexdigest()[:16]
+    return f"gate-sess-{digest}"
+
+
+def _apply_session_headers(forward: dict[str, str], request: Request) -> dict[str, str]:
+    """Ensure exactly one canonical ``session_id`` (and at most one
+    ``x-client-request-id``) is forwarded upstream.
+
+    Collapses any case-variant duplicates, forwards a client-supplied
+    ``session_id`` verbatim, otherwise injects the deterministic fallback.
+    Never touches gate-managed (``x-llama-gate-*``) headers — those are
+    already stripped by :func:`filter_headers`.
+    """
+    session_value: str | None = None
+    request_id: str | None = None
+    for name in list(forward):
+        lowered = name.lower()
+        if lowered == "session_id":
+            value = forward.pop(name).strip()
+            if value:
+                session_value = value
+        elif lowered == "x-client-request-id":
+            value = forward.pop(name).strip()
+            if value and request_id is None:
+                request_id = value
+    if session_value is None:
+        session_value = _fallback_session_id(request)
+    forward["session_id"] = session_value
+    if request_id is not None:
+        forward["x-client-request-id"] = request_id
+    return forward
 
 
 def _bad_gateway_response(exc: Exception) -> JSONResponse:
@@ -368,7 +414,9 @@ def create_app(
                 },
             )
 
-        forward_headers = filter_headers(request.headers.items())
+        forward_headers = _apply_session_headers(
+            filter_headers(request.headers.items()), request
+        )
         target_url = _target_path(request)
 
         if is_streaming:
@@ -440,7 +488,9 @@ def create_app(
             return JSONResponse(status_code=503, content={"error": "llama-gate starting"})
 
         raw_body = await request.body()
-        forward_headers = filter_headers(request.headers.items())
+        forward_headers = _apply_session_headers(
+            filter_headers(request.headers.items()), request
+        )
 
         try:
             resp = await client.request(
