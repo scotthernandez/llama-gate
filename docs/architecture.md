@@ -6,40 +6,36 @@
 
 ## 1. Admission State Machine
 
-Incoming inference requests on configured gated endpoints (`LLAMA_GATE_GATED_PATHS`, defaulting to `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses`) are classified by `estimate_prompt_tokens()`:
+Incoming inference requests on configured gated endpoints (`LLAMA_GATE_GATED_PATHS`, defaulting to `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, and `/v1/responses`) are classified by `estimate_prompt_tokens()` plus the requested completion budget (`max_tokens` / `max_completion_tokens`):
 
-- **Small request (`tokens < deep_threshold`):**
-  Can be admitted immediately if:
-  1. `active_deep == 0`
-  2. `active_small < max_parallel_small`
-  3. No deep request is waiting ahead of it in `waiting_queue[:idx]`.
-- **Deep request (`tokens >= deep_threshold`):**
-  Requires **solitary exclusive access** and can be admitted only when:
-  1. It is at the head of the queue (`idx == 0`)
-  2. `active_deep == 0` and `active_small == 0`.
+- **Fast lane (`fast_lane_enabled` and not a thinking/reasoning request):** size estimate `prompt_tokens + max_tokens < fast_lane_max_tokens` (default `8_000`). Admitted immediately, bypassing the token budget and AIMD concurrency machinery entirely (Phase 4 prep for filter-lane retirement). Thinking/reasoning requests never take the fast lane — see `detect_thinking_request()`.
+- **Queued request (everything else):** enters the FIFO `waiting_queue` and is admitted only when:
+  1. **Idle bypass:** no leases are in flight at all (a solo oversized request — e.g. 165k tokens against a 160k budget — runs instead of 429-looping forever), or
+  2. `len(in_flight_leases) < current_concurrency` (the AIMD-controlled limit, section 5), and
+  3. `in_flight_tokens + estimated_tokens <= token_budget` (default `160_000`), and
+  4. for background requests (`X-Llama-Gate-Priority: background`): no interactive request is waiting ahead of it.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Queued: "Enqueue (call_id, is_deep)"
+    [*] --> FastLane: "size < fast_lane_max_tokens & not thinking"
+    FastLane --> Released: "Stream done / disconnect / non-stream done"
+    [*] --> Queued: "Enqueue (call_id, tokens, lane)"
     Queued --> Rejected429: "elapsed >= queue_timeout"
     Queued --> Cancelled: "Client aborts while queued"
-    Queued --> AdmittedSmall: "not is_deep & active_deep==0 & active_small<max & no deep ahead"
-    Queued --> AdmittedDeep: "is_deep & idx==0 & active_deep==0 & active_small==0"
-    AdmittedSmall --> Released: "Stream done / disconnect / non-stream done"
-    AdmittedDeep --> Released: "Stream done / disconnect / non-stream done"
-    AdmittedSmall --> Reclaimed: "age > watchdog_ttl"
-    AdmittedDeep --> Reclaimed: "age > watchdog_ttl"
+    Queued --> Admitted: "idle | concurrency & budget fit & lane order"
+    Admitted --> Released: "Stream done / disconnect / non-stream done"
+    Admitted --> Reclaimed: "age > watchdog_ttl"
     Released --> [*]
     Reclaimed --> [*]
     Rejected429 --> [*]
     Cancelled --> [*]
 ```
 
-### FIFO Anti-Starvation
+### Lane Ordering & Anti-Starvation
 
-If `small_1` is running on slot 0 and `deep_1` arrives, `deep_1` enters `waiting_queue` at index 0 and waits for `small_1` to finish. If `small_2` arrives afterward, `small_2` sees `deep_1` ahead of it (`has_deep_ahead == True`) and waits behind `deep_1` instead of sneaking into slot 1 and indefinitely postponing `deep_1`.
+The queue is sorted interactive-first, then background, FIFO within each lane (`_try_admit_queue()`). A background request is only admitted when no interactive request is waiting ahead of it, so a backlog of interactive traffic cannot be starved by continuous background arrivals — and background work still drains whenever the interactive queue is empty.
 
-If `deep_1` times out or is cancelled while waiting, `finally:` removes `deep_1` from `waiting_queue` and broadcasts `cond.notify_all()`, immediately unblocking queued small requests behind it.
+If a queued request times out or is cancelled while waiting, the `finally:`-style cleanup in `acquire()` removes its entry from `waiting_queue` and broadcasts `cond.notify_all()`, immediately re-evaluating the requests behind it.
 
 ---
 
@@ -55,7 +51,7 @@ Full tokenizer execution per request adds latency and requires model-specific to
   - Legacy `prompt` strings or string arrays
   - Responses API `input` payloads
 
-Using `3.3` chars/token errs slightly conservative for mixed prose and code payloads so large prompts cross `deep_threshold` safely before saturating KV cache.
+Using `3.3` chars/token errs slightly conservative for mixed prose and code payloads so large prompts cross the token budget safely before saturating KV cache. For the fast-lane size check the estimate is extended by the requested completion budget (`max_tokens` / `max_completion_tokens`), so a short prompt that asks for a long completion is not misclassified as fast-lane traffic.
 
 ---
 
@@ -73,36 +69,32 @@ Streaming proxies commonly leak concurrency permits if a response generator is w
 
 ## 4. Dynamic `Retry-After` & Backpressure
 
-Rather than blocking HTTP clients indefinitely in a long queue (which causes gateway timeouts and blind client retries), `llama-gate` bounds queue waiting to `queue_timeout` (default `20.0s`).
+Rather than blocking HTTP clients indefinitely in a long queue (which causes gateway timeouts and blind client retries), `llama-gate` bounds queue waiting to `queue_timeout` (default `20.0s`, overridable per request via `X-Llama-Gate-Queue-Timeout`).
 
-Every completed slot release updates an exponential moving average of turn duration using `time.monotonic()` (all parameters configurable via `LLAMA_GATE_EMA_*` and `LLAMA_GATE_RETRY_AFTER_*`):
-
-```text
-EMA_turn = (1 - ema_alpha) * EMA_turn + ema_alpha * max(ema_min_duration, duration)
-```
-
-When a queued request times out, `llama-gate` returns `HTTP 429 Too Many Requests` with a clamped integer `Retry-After` header:
+When a queued request times out, `llama-gate` returns `HTTP 429 Too Many Requests` with an integer `Retry-After` header estimated from current budget pressure and queue depth (`_dynamic_retry_after()`):
 
 ```text
-next_slot_free = min(max(retry_after_min_remaining, EMA_turn - elapsed) for active leases)
-estimated_wait = next_slot_free + (queue_depth / max(1, max_parallel_small)) * EMA_turn
-Retry-After    = clamp(estimated_wait, retry_after_min, retry_after_max)
+budget_pressure = in_flight_tokens / token_budget
+Retry-After    = max(1, int(base * (1 + budget_pressure + queue_depth * 0.5)))   # base = 1.0s
 ```
 
-By default, `ema_seed=10.0`, `ema_alpha=0.15`, `ema_min_duration=0.5`, `retry_after_min_remaining=2.0`, and `Retry-After` is clamped to `[5, 60]` seconds.
+The 429 also carries the gate diagnostic headers documented in section 7 (`X-Llama-Gate-Reason`, `X-Llama-Gate-Queue-Depth`, `X-Llama-Gate-Priority-Applied`). The legacy turn-duration EMA and `retry_after_min_remaining` knobs are no longer consumed by admission (kept loadable for one release; see `docs/configuration.md`).
 
 ---
 
-## 5. Watchdog & Physical `/slots` Reconciliation
+## 5. AIMD Concurrency Control & Watchdog
 
-Two complementary safety nets protect against unexpected anomalies:
+Admission concurrency is controlled additively-increasing/multiplicative-decreasing style against measured inter-token latency (ITL), with a watchdog as the last-resort lease reclaimer:
 
-1. **Watchdog TTL (`watchdog_ttl`, default `300s`):** On every `acquire()` and every periodic reconciliation tick, leases whose monotonic age exceeds `watchdog_ttl` are reclaimed and counted in `llama_gate_reclaimed_leases_total`.
-2. **Background Discovery, Override Auditing & Ground-Truth Reconciliation (`reconcile_interval`, default `15s`):**
-   - Queries upstream `GET /slots`.
-   - Updates `max_parallel_small` (unless `LLAMA_GATE_MAX_SMALL` / `--max-small` was explicitly set) and `deep_threshold` (`int(n_ctx * deep_threshold_ratio)` unless `LLAMA_GATE_DEEP_THRESHOLD` / `--deep-threshold` was explicitly set), waking queued waiters if capacity increased.
-   - Records discovered topology and audits active explicit overrides against `/slots` at startup, on upstream topology changes, and once per `override_log_interval` (default `86400s` / daily) so accidental configuration drift stands out clearly in logs and `/health`.
-   - If physical `/slots` reports zero slots processing (`is_processing == False`) and `in_flight` is empty while counters remain non-zero, resets counters to `0`, increments `llama_gate_reconciliations_total`, and wakes waiters.
+1. **AIMD concurrency (`min_concurrency` default `1`, `max_concurrency` default `4`, `itl_ceiling_s` default `0.035`):**
+   - The proxy feeds every streamed chunk to `gate.record_token(call_id)`, which samples inter-token latency per lease.
+   - Once a lease has >= 3 ITL samples, the mean of the last 3 is compared against `itl_ceiling_s`: below the ceiling the limit grows by 1 (up to `max_concurrency`); at or above it the limit shrinks by 1 (down to `min_concurrency`).
+   - Adjustments are rate-limited to at most one per 2s cooldown window to prevent oscillation.
+   - TTFT is recorded for observability only and never drives AIMD — TTFT includes prompt prefill and would always violate a ~35ms ITL ceiling.
+   - The current limit is exposed in `/health` (`gate.current_concurrency`) and `/metrics` (`llama_gate_current_concurrency`).
+2. **Watchdog TTL (`watchdog_ttl`, default `300s`):** A background task checks every 30s and reclaims leases whose monotonic age exceeds `watchdog_ttl`, returning their tokens to the budget and waking waiters. Reclaims are counted in `llama_gate_reclaimed_leases_total`.
+
+There is no upstream topology discovery or reconciliation: Basalt exposes no `/slots` endpoint, so all admission state is proxy-side (see `docs/SPEC.md` LG-ADM-01). The legacy `/slots`-derived settings remain loadable but unused for one release (see `docs/configuration.md`).
 
 ---
 

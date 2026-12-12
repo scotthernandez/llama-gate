@@ -2,10 +2,9 @@
 
 `llama-gate` loads configuration with the following precedence (highest to lowest):
 
-1. **CLI flags** (e.g., `--deep-threshold 70000`)
-2. **Environment variables** (e.g., `LLAMA_GATE_DEEP_THRESHOLD=70000`)
-3. **Upstream `/slots` auto-discovery** (for `max_parallel_small` and `deep_threshold`, unless overridden by #1 or #2)
-4. **Built-in defaults**
+1. **CLI flags** (e.g., `--queue-timeout 30`)
+2. **Environment variables** (e.g., `LLAMA_GATE_QUEUE_TIMEOUT=30`)
+3. **Built-in defaults**
 
 ---
 
@@ -30,10 +29,10 @@
 | `LLAMA_GATE_ITL_CEILING_S` | — | `float` | `0.035` | Inter-token latency ceiling (seconds, `> 0`) for AIMD growth. |
 | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `int` | `8000` | Requests whose prompt-token estimate plus requested completion budget is below this token count bypass budget checks (`>= 0`). |
 | `LLAMA_GATE_FAST_LANE_ENABLED` | — | `bool` | `True` | Master toggle for the fast lane; `False` disables it entirely (Phase 4 kill switch). |
-| `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `int` | `50000` (or auto) | **Deprecated** (`/slots`-derived; unused under Basalt admission). Prompt token cutoff (`>=`) requiring solitary exclusive execution. Setting this disables auto-computation from `n_ctx`. |
-| `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `float` | `0.38` | Context ratio (`(0.0, 1.0]`) used to derive `deep_threshold = int(n_ctx * ratio)` during `/slots` discovery. |
-| `LLAMA_GATE_MAX_SMALL` | `--max-small` | `int` | `2` (or auto) | Maximum concurrent small requests (`> 0`). Setting this disables auto-sizing from `/slots`. |
-| `LLAMA_GATE_DEFAULT_N_CTX` | — | `int` | `131072` | Fallback context size used if `/slots` omits `n_ctx`. |
+| `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `int` | `50000` | **Deprecated** (`/slots`-derived; unused under Basalt admission, kept loadable for one release). |
+| `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `float` | `0.38` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_MAX_SMALL` | `--max-small` | `int` | `2` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_DEFAULT_N_CTX` | — | `int` | `131072` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
 | `LLAMA_GATE_CHARS_PER_TOKEN` | `--chars-per-token` | `float` | `3.3` | Character-to-token divisor used by the prompt token estimator (`> 0`). |
 
 ### Queue, Watchdog & Dynamic `Retry-After`
@@ -41,19 +40,19 @@
 | Environment Variable | CLI Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `float` | `20.0` | Maximum seconds a request waits in queue before receiving `HTTP 429`. |
-| `LLAMA_GATE_QUEUE_POLL_INTERVAL` | — | `float` | `1.0` | Maximum condition wait slice (seconds) while checking queue timeout. |
-| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `int \| None` | `None` | Maximum concurrent `background`-priority requests (`0`, `none`, or empty leaves unbounded). |
-| `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `int` | `0` | Number of interactive small slots reserved away from background-priority admission (`>= 0`). |
-| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `float \| None` | `None` | Queue timeout override (seconds) for `background`-priority requests (`0` enables fail-fast `429`). |
-| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `str \| None` | `None` | Optional peer `llama-server` `/slots` URL (`http://`/`https://`); pauses background traffic when any peer slot has `is_processing=true` (fail-open). |
-| `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `float` | `300.0` | Maximum lease age in seconds before watchdog reclamation frees the slot. |
-| `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `float` | `15.0` | Seconds between background `/slots` discovery & reconciliation probes (`0` disables background loop). |
-| `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `float` | `5.0` | Lower bound (seconds) for dynamic `Retry-After` headers on `429` responses. |
-| `LLAMA_GATE_RETRY_AFTER_MAX` | `--retry-after-max` | `float` | `60.0` | Upper bound (seconds) for dynamic `Retry-After` headers (`>= retry_after_min`). |
-| `LLAMA_GATE_RETRY_AFTER_MIN_REMAINING` | — | `float` | `2.0` | Floor (seconds) on remaining active turn time when computing `Retry-After`. |
-| `LLAMA_GATE_EMA_SEED` | — | `float` | `10.0` | Initial turn-duration EMA seed in seconds. |
-| `LLAMA_GATE_EMA_ALPHA` | — | `float` | `0.15` | Smoothing factor (`(0.0, 1.0]`) applied on each completed request release. |
-| `LLAMA_GATE_EMA_MIN_DURATION` | — | `float` | `0.5` | Minimum recorded request duration (seconds) fed into the EMA. |
+| `LLAMA_GATE_QUEUE_POLL_INTERVAL` | — | `float` | `1.0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `int \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `int` | `0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `float \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `str \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `float` | `300.0` | Maximum lease age in seconds before the watchdog reclaims it and frees the token budget. |
+| `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `float` | `15.0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `float` | `5.0` | **Deprecated** (unused under Basalt admission; `Retry-After` is now computed from budget pressure + queue depth — see `docs/architecture.md` §4). |
+| `LLAMA_GATE_RETRY_AFTER_MAX` | `--retry-after-max` | `float` | `60.0` | **Deprecated** (unused under Basalt admission). |
+| `LLAMA_GATE_RETRY_AFTER_MIN_REMAINING` | — | `float` | `2.0` | **Deprecated** (unused under Basalt admission). |
+| `LLAMA_GATE_EMA_SEED` | — | `float` | `10.0` | **Deprecated** (turn-duration EMA no longer drives `Retry-After`). |
+| `LLAMA_GATE_EMA_ALPHA` | — | `float` | `0.15` | **Deprecated** (turn-duration EMA no longer drives `Retry-After`). |
+| `LLAMA_GATE_EMA_MIN_DURATION` | — | `float` | `0.5` | **Deprecated** (turn-duration EMA no longer drives `Retry-After`). |
 
 ### Upstream Timeouts & HTTP Pool
 
@@ -61,19 +60,19 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `LLAMA_GATE_CONNECT_TIMEOUT` | `--connect-timeout` | `float` | `5.0` | TCP connect timeout (seconds) to upstream `llama-server`. |
 | `LLAMA_GATE_READ_TIMEOUT` | `--read-timeout` | `float \| None` | `None` (unbounded) | Upstream read timeout in seconds (`0`, `none`, or empty disables timeout for long prefill/SSE streams). |
-| `LLAMA_GATE_PROBE_TIMEOUT` | `--probe-timeout` | `float` | `2.0` | Timeout (seconds) for `/health`, `/metrics`, `/slots`, and reconciliation probes. |
-| `LLAMA_GATE_DISCOVERY_TIMEOUT` | `--discovery-timeout` | `float` | `3.0` | Timeout (seconds) for `/slots` topology discovery requests. |
+| `LLAMA_GATE_PROBE_TIMEOUT` | `--probe-timeout` | `float` | `2.0` | Timeout (seconds) for upstream `/health` probes. |
+| `LLAMA_GATE_DISCOVERY_TIMEOUT` | `--discovery-timeout` | `float` | `3.0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
 | `LLAMA_GATE_MAX_CONNECTIONS` | — | `int` | `128` | `httpx.AsyncClient` maximum total connections to upstream. |
 | `LLAMA_GATE_MAX_KEEPALIVE_CONNECTIONS` | — | `int` | `64` | `httpx.AsyncClient` maximum keepalive pooled connections. |
 
-### Logging & Override Auditing
+### Logging
 
 | Environment Variable | CLI Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `LLAMA_GATE_LOG_LEVEL` | `--log-level` | `str` | `INFO` | Application logging level (`CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`). |
 | `LLAMA_GATE_HTTP_LOG_LEVEL` | `--http-log-level` | `str` | `WARNING` | Log level for `httpx`/`httpcore` upstream HTTP client logs (keeps 1 Hz health probes quiet). |
 | `LLAMA_GATE_LOG_HEALTH_CHECKS` | `--log-health-checks` | `bool` | `false` | When `true` alongside `--access-log`, keeps HTTP `200` `GET /health` entries in `uvicorn.access`. |
-| `LLAMA_GATE_OVERRIDE_LOG_INTERVAL` | `--override-log-interval` | `float` | `86400.0` | Seconds between periodic reminder logs when explicit overrides are active (`0` disables daily reminders). |
+| `LLAMA_GATE_OVERRIDE_LOG_INTERVAL` | `--override-log-interval` | `float` | `86400.0` | **Deprecated** (override auditing removed with `/slots` discovery; unused under Basalt admission). |
 | — | `--access-log` | flag | `False` | Enable uvicorn per-request HTTP access logs. |
 | — | `--version` | flag | — | Print installed version and exit. |
 
@@ -89,32 +88,15 @@ Load balancers like HAProxy often poll `GET /health` every 1 second. `llama-gate
 
 ---
 
-## Startup & Daily Override Auditing
-
-When `LLAMA_GATE_MAX_SMALL` or `LLAMA_GATE_DEEP_THRESHOLD` is pinned explicitly, `llama-gate` compares your configured value against the upstream `/slots` topology (`slots` and `int(n_ctx * ratio)`):
-
-- **At startup (first discovery) and whenever upstream topology changes:** Logs the resolved topology (`override` vs `auto`) and emits a `WARNING` if an explicit override differs from the discovered value (or `INFO` if it matches).
-- **Daily reminder:** While any explicit override remains active, repeats the audit comparison once every `LLAMA_GATE_OVERRIDE_LOG_INTERVAL` seconds (default `86400s` = 24 hours; set to `0` to disable periodic reminders) so stale overrides after an upstream `-np` or `-c` change remain visible in logs.
-- **`/health` visibility:** `GET /health` always reports both `gate.discovered` and `gate.overrides` (including `configured`, `discovered`, and `differs`).
-
----
-
 ## Tuning Guidance
 
-### Auto-Discovery vs. Explicit Overrides
+### Token Budget & AIMD Concurrency
 
-By default, `llama-gate` probes `GET /slots` on startup:
+Basalt admission is entirely proxy-side (no upstream `/slots` discovery). Tune the two admission dials against your Basalt KV cache and latency targets:
 
-- `max_parallel_small` adapts to `len(slots)` (matching `llama-server -np N`).
-- `deep_threshold` adapts to `int(n_ctx * LLAMA_GATE_DEEP_THRESHOLD_RATIO)` (for example, `131072 * 0.38 = 49807`).
-
-If you swap models or run `-np 4` with a unified 128K KV cache (`131072`), consider setting an explicit ceiling such as:
-
-```bash
-LLAMA_GATE_DEEP_THRESHOLD=70000
-```
-
-when medium-sized agentic prompts (e.g., 45K–65K tokens) still fit comfortably alongside one or two short interactive turns, while reserving solitary mode for genuinely deep contexts (`>= 70K`). Leave `LLAMA_GATE_MAX_SMALL` unset unless you intentionally want a stricter concurrency cap than `llama-server -np`.
+- `LLAMA_GATE_TOKEN_BUDGET` (default `160000`): the in-flight token ceiling. Requests are admitted only while `in_flight_tokens + estimated_tokens <= token_budget`; oversized solo requests still run via the idle bypass. Raise it only if Basalt's KV cache has headroom for more concurrent context.
+- `LLAMA_GATE_MIN_CONCURRENCY` / `LLAMA_GATE_MAX_CONCURRENCY` (default `1` / `4`): the AIMD bounds. The gate starts at `min_concurrency` and grows toward `max_concurrency` while measured inter-token latency stays under `LLAMA_GATE_ITL_CEILING_S` (default `0.035`); it shrinks back down on violations.
+- `LLAMA_GATE_FAST_LANE_ENABLED` (default `True`): master kill switch for the fast lane. Set `False` to force every request — including short non-thinking ones — through the budget/concurrency machinery (Phase 4 rollback path).
 
 ### Watchdog TTL vs. Long Prefill Turns
 
