@@ -19,6 +19,12 @@ def render_gate_metrics(gate: BasaltAdmissionGate, upstream_metrics: str = "") -
         "# HELP llama_gate_in_flight_leases Number of requests currently admitted (leases held).",
         "# TYPE llama_gate_in_flight_leases gauge",
         f"llama_gate_in_flight_leases {len(gate.in_flight_leases)}",
+        # Compatibility alias for pre-v0.3.0 consumers (Grafana panel
+        # 'Llama-Gate Slots & Queue Pressure', mcp_local_offload.py
+        # _check_gate_capacity). Remove after cutover.
+        "# HELP llama_gate_active_slots Deprecated alias for llama_gate_in_flight_leases.",
+        "# TYPE llama_gate_active_slots gauge",
+        f"llama_gate_active_slots {len(gate.in_flight_leases)}",
         "# HELP llama_gate_current_concurrency Current AIMD concurrency limit.",
         "# TYPE llama_gate_current_concurrency gauge",
         f"llama_gate_current_concurrency {gate.current_concurrency}",

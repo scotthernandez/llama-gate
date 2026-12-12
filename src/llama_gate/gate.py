@@ -67,6 +67,9 @@ class BasaltAdmissionGate:
         # AIMD concurrency control
         self.current_concurrency: int = config.min_concurrency
         self.last_itl_sample: float | None = None
+        # Rate-limit AIMD adjustments: at most one per cooldown window
+        self._last_aimd_update: float = 0.0
+        self._aimd_cooldown_s: float = 2.0
 
         # Queue management
         self.waiting_queue: list[QueueEntry] = []
@@ -139,6 +142,12 @@ class BasaltAdmissionGate:
 
     def _can_admit_locked(self, entry: QueueEntry) -> bool:
         """Check if a queue entry can be admitted (must hold lock)."""
+        # Idle bypass: when the gate is completely idle, admit unconditionally
+        # so a solo oversized request (e.g. 165k-192k tokens vs 160k budget)
+        # runs instead of 429-looping forever.
+        if not self.in_flight_leases:
+            return True
+
         # Check concurrency limit
         if len(self.in_flight_leases) >= self.current_concurrency:
             return False
@@ -192,6 +201,7 @@ class BasaltAdmissionGate:
         async with self._cond:
             # Fast lane: small requests bypass budget checks
             if estimated_tokens < self.config.fast_lane_max_tokens:
+                self.metrics_requests_total += 1
                 self._admit_now(call_id, estimated_tokens, is_background)
                 return call_id
 
@@ -201,7 +211,9 @@ class BasaltAdmissionGate:
                 estimated_tokens=estimated_tokens,
                 enqueued_at=time.monotonic(),
                 is_background=is_background,
-                queue_timeout=queue_timeout or self.config.queue_timeout,
+                queue_timeout=(
+                    queue_timeout if queue_timeout is not None else self.config.queue_timeout
+                ),
             )
             self.waiting_queue.append(entry)
             self.metrics_requests_total += 1
@@ -229,7 +241,6 @@ class BasaltAdmissionGate:
                 )
                 return call_id
             except asyncio.TimeoutError:
-                # Remove from queue and notify others
                 self.waiting_queue = [q for q in self.waiting_queue if q.call_id != call_id]
                 self.metrics_timeouts_total += 1
                 self._cond.notify_all()
@@ -237,6 +248,17 @@ class BasaltAdmissionGate:
                     "Queue timeout for %s: waited %.1fs, queue_depth=%d",
                     call_id,
                     entry.queue_timeout,
+                    len(self.waiting_queue),
+                )
+                raise
+            except BaseException:
+                # Client disconnect / task cancellation: remove the ghost queue
+                # entry so it cannot block background admission or leak a lease.
+                self.waiting_queue = [q for q in self.waiting_queue if q.call_id != call_id]
+                self._cond.notify_all()
+                logger.info(
+                    "Cancelled while queued: %s (queue_depth=%d)",
+                    call_id,
                     len(self.waiting_queue),
                 )
                 raise
@@ -298,11 +320,14 @@ class BasaltAdmissionGate:
 
     async def release(self, call_id: str, *, ttft: float | None = None) -> None:
         """
-        Release a lease and update AIMD concurrency.
+        Release a lease.
 
         Args:
             call_id: The request identifier.
-            ttft: Time to first token in seconds (for streaming requests).
+            ttft: Time to first token in seconds (recorded for observability
+                only; AIMD is driven strictly by ITL samples, never TTFT —
+                TTFT includes prompt prefill and would always violate the
+                35ms ITL ceiling).
         """
         async with self._lock:
             lease = self.in_flight_leases.pop(call_id, None)
@@ -310,11 +335,8 @@ class BasaltAdmissionGate:
                 return  # Already released or reclaimed
 
             self.in_flight_tokens -= lease.estimated_tokens
-
-            # Update AIMD concurrency based on ITL
             if ttft is not None:
                 lease.ttft = ttft
-                self._update_concurrency(ttft)
 
             logger.debug(
                 "Released %s: tokens=%d, in_flight_tokens=%d, concurrency=%d/%d",
@@ -329,29 +351,33 @@ class BasaltAdmissionGate:
             self._cond.notify_all()
 
     def record_token(self, call_id: str) -> None:
-        """Record an inter-token latency sample for a streaming request."""
-        # This is called from the streaming path to measure ITL
-        async def _record():
-            async with self._lock:
-                lease = self.in_flight_leases.get(call_id)
-                if lease is None:
-                    return
+        """Record an inter-token latency sample for a streaming request.
 
-                now = time.monotonic()
-                if lease.last_token_at is not None:
-                    itl = now - lease.last_token_at
-                    lease.itl_samples.append(itl)
-                    self.last_itl_sample = itl
+        Synchronous by design: the proxy calls this per streamed chunk on a
+        single event loop. No awaits inside, so no lock is needed and no
+        per-chunk asyncio task is spawned. AIMD updates are rate-limited to
+        one adjustment per cooldown window to prevent wild oscillation.
+        """
+        lease = self.in_flight_leases.get(call_id)
+        if lease is None:
+            return
 
-                    # Update concurrency based on recent ITL
-                    if len(lease.itl_samples) >= 3:
-                        recent_itl = sum(lease.itl_samples[-3:]) / 3
-                        self._update_concurrency(recent_itl)
+        now = time.monotonic()
+        if lease.last_token_at is not None:
+            itl = now - lease.last_token_at
+            lease.itl_samples.append(itl)
+            self.last_itl_sample = itl
 
-                lease.last_token_at = now
+            # Rate-limited AIMD: at most one update per cooldown window
+            if (
+                len(lease.itl_samples) >= 3
+                and now - self._last_aimd_update >= self._aimd_cooldown_s
+            ):
+                recent_itl = sum(lease.itl_samples[-3:]) / 3
+                self._update_concurrency(recent_itl)
+                self._last_aimd_update = now
 
-        # Fire-and-forget (don't block the streaming path)
-        asyncio.create_task(_record())
+        lease.last_token_at = now
 
     def _update_concurrency(self, itl: float) -> None:
         """Update AIMD concurrency based on measured ITL (must hold lock)."""
