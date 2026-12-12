@@ -203,6 +203,38 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["error"]["retry_after"], retry_val)
             await gate.release("held_slot")
 
+    async def test_admission_never_calls_upstream_slots_endpoint(self) -> None:
+        """Regression: the admission layer must never poll upstream /slots —
+        gated traffic (429 and 200 paths) plus /metrics must not touch it."""
+        seen_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            if request.url.path == "/metrics":
+                return httpx.Response(200, text="")
+            return httpx.Response(200, json={"ok": True})
+
+        cfg = GateConfig(
+            min_concurrency=1, max_concurrency=1, queue_timeout=0.05,
+            fast_lane_max_tokens=0,
+        )
+        _, gate, up, client = self._make_client(handler, config=cfg)
+        async with up, client:
+            await gate.acquire("held_slot", 500)
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "blocked"}]},
+            )
+            self.assertEqual(resp.status_code, 429)
+            await gate.release("held_slot")
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "allowed"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            await client.get("/metrics")
+        self.assertNotIn("/slots", seen_paths)
+
     async def test_passthrough_and_hop_by_hop_header_stripping(self) -> None:
         captured_headers: dict[str, str] = {}
         captured_url: str = ""

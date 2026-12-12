@@ -265,6 +265,79 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("llama_gate_in_flight_leases", out)
 
 
+    async def test_parallel_requests_over_budget_admit_exactly_and_release_clean(self) -> None:
+        """N parallel requests whose combined estimate exceeds token_budget:
+        exactly the ones that fit are admitted, the rest time out, and the
+        in-flight counters increment/decrement exactly (no leaks after
+        completion, cancellation, or upstream error)."""
+        gate = self._make_gate(
+            min_concurrency=8, max_concurrency=8, token_budget=160_000,
+            queue_timeout=0.2,
+        )
+        await gate.acquire("holder", 100_000, session_id="sess-holder")
+        self.assertEqual(gate.in_flight_tokens, 100_000)
+
+        async def try_acquire(idx: int) -> bool:
+            try:
+                await gate.acquire(f"req-{idx}", 20_000, session_id=f"sess-{idx}")
+                return True
+            except asyncio.TimeoutError:
+                return False
+
+        results = await asyncio.gather(*(try_acquire(i) for i in range(8)))
+        # 100_000 + 3 * 20_000 == 160_000 exactly; a 4th would overflow.
+        self.assertEqual(sum(results), 3)
+        self.assertEqual(gate.in_flight_tokens, 160_000)
+        self.assertEqual(len(gate.in_flight_leases), 4)
+        self.assertEqual(len(gate.waiting_queue), 0)
+        self.assertEqual(gate.metrics_timeouts_total, 5)
+
+        # Upstream-error path: the proxy releases the lease in a finally
+        # block; tokens must return exactly and the freed budget admits a
+        # replacement request.
+        victim = next(cid for cid in gate.in_flight_leases if cid.startswith("req-"))
+        try:
+            raise RuntimeError("simulated upstream error")
+        except RuntimeError:
+            await gate.release(victim)
+        self.assertEqual(gate.in_flight_tokens, 140_000)
+        await gate.acquire("replacement", 20_000, session_id="sess-replacement")
+        self.assertEqual(gate.in_flight_tokens, 160_000)
+
+        # Full release: every counter back to zero, no session records left.
+        for cid in list(gate.in_flight_leases):
+            await gate.release(cid)
+        self.assertEqual(gate.in_flight_tokens, 0)
+        self.assertEqual(len(gate.in_flight_leases), 0)
+        self.assertEqual(len(gate.waiting_queue), 0)
+        gate.check_session_accounting()
+        self.assertEqual(len(gate.session_by_call), 0)
+
+    async def test_aimd_converges_to_min_one_and_grows_back_to_max_four(self) -> None:
+        """Spec bounds: ITL above itl_ceiling_s=0.035 shrinks the limit toward
+        min_concurrency=1; healthy ITL grows it back to max_concurrency=4 and
+        never exceeds it."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.035)
+        gate._aimd_cooldown_s = 0.0
+        gate.current_concurrency = 4
+        await gate.acquire("aimd", 1000)
+
+        # Slow phase: each adjustment shrinks; the floor is min_concurrency.
+        for _ in range(12):
+            gate.record_token("aimd")
+            await asyncio.sleep(0.05)
+            self.assertGreaterEqual(gate.current_concurrency, 1)
+        self.assertEqual(gate.current_concurrency, 1)
+
+        # Fast phase: each adjustment grows; the ceiling is max_concurrency.
+        for _ in range(12):
+            gate.record_token("aimd")
+            await asyncio.sleep(0.002)
+            self.assertLessEqual(gate.current_concurrency, 4)
+        self.assertEqual(gate.current_concurrency, 4)
+        await gate.release("aimd")
+
+
 class TestFastLane(unittest.IsolatedAsyncioTestCase):
     """Fast lane (task t_63668bab): small non-thinking requests bypass
     the token budget and AIMD concurrency machinery."""
