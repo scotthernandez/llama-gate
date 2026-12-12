@@ -154,6 +154,27 @@ class BasaltAdmissionGate:
 
         return True
 
+    def _admit_if_possible_locked(self, call_id: str) -> bool:
+        """Try to admit this specific request if possible (must hold lock). Returns True if admitted."""
+        # Already admitted?
+        if call_id in self.in_flight_leases:
+            return True
+
+        # Find this request in the queue
+        entry = next((q for q in self.waiting_queue if q.call_id == call_id), None)
+        if entry is None:
+            return False  # Not in queue (already timed out or never enqueued)
+
+        # Check if admissible
+        if not self._can_admit_locked(entry):
+            return False
+
+        # Admit it
+        self.waiting_queue.remove(entry)
+        self._admit_now(call_id, entry.estimated_tokens, entry.is_background)
+        self._cond.notify_all()
+        return True
+
     async def acquire(
         self,
         call_id: str,
@@ -194,6 +215,11 @@ class BasaltAdmissionGate:
                 self.current_concurrency,
                 self.config.max_concurrency,
             )
+
+            # Try to admit immediately (may fit under budget/concurrency)
+            admitted = self._admit_if_possible_locked(call_id)
+            if admitted:
+                return call_id
 
             # Wait for admission or timeout
             try:
@@ -242,8 +268,12 @@ class BasaltAdmissionGate:
             if call_id in self.in_flight_leases:
                 return
 
-            # Try to admit from queue
+            # Try to admit from queue (this request may now be admissible)
             await self._try_admit_queue()
+
+            # Re-check after admission attempt
+            if call_id in self.in_flight_leases:
+                return
 
             # Wait for state change (release, timeout, or cancellation)
             await self._cond.wait()
@@ -263,6 +293,7 @@ class BasaltAdmissionGate:
 
             self.waiting_queue.pop(0)
             self._admit_now(entry.call_id, entry.estimated_tokens, entry.is_background)
+            # Notify all waiters (not just one) since multiple may now be admissible
             self._cond.notify_all()
 
     async def release(self, call_id: str, *, ttft: float | None = None) -> None:

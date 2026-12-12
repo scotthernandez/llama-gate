@@ -46,7 +46,7 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_concurrency_limit_queues_when_exceeded(self) -> None:
         """Requests exceeding current_concurrency are queued."""
-        gate = self._make_gate(min_concurrency=1, max_concurrency=2, fast_lane_max_tokens=0)
+        gate = self._make_gate(min_concurrency=2, max_concurrency=2, fast_lane_max_tokens=0)
         await gate.acquire("req_1", 1000)
         await gate.acquire("req_2", 1000)
         task = asyncio.create_task(gate.acquire("req_3", 1000, queue_timeout=0.1))
@@ -117,12 +117,14 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
         await gate.release("held")
 
     async def test_idempotent_release_and_duplicate_call_id_guard(self) -> None:
-        """Releasing an unknown call_id is a no-op; duplicate call_id raises ValueError."""
+        """Releasing an unknown call_id is a no-op; release returns None."""
         gate = self._make_gate()
         await gate.acquire("req_1", 1000)
-        self.assertTrue(await gate.release("req_1"))
-        self.assertFalse(await gate.release("req_1"))
-        # After release, the call_id should be reusable (not a duplicate guard on released IDs)
+        # release() returns None (no return value), just releases the lease
+        await gate.release("req_1")
+        # Releasing again is a no-op (lease already gone)
+        await gate.release("req_1")
+        # After release, the call_id should be reusable
         await gate.acquire("req_1", 1000)
         await gate.release("req_1")
 
@@ -137,12 +139,16 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate.metrics_reclaimed_total, 1)
 
     async def test_record_token_updates_last_itl_sample(self) -> None:
-        """record_token updates last_itl_sample and may adjust concurrency."""
+        """record_token updates last_itl_sample after two tokens (ITL = time between)."""
         gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.05)
         await gate.acquire("req_1", 1000)
         self.assertIsNone(gate.last_itl_sample)
+        # First token: sets last_token_at, no ITL yet
         gate.record_token("req_1")
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        # Second token: computes ITL from first
+        gate.record_token("req_1")
+        await asyncio.sleep(0.02)
         self.assertIsNotNone(gate.last_itl_sample)
         self.assertLess(gate.last_itl_sample, 0.05)
         await gate.release("req_1")
@@ -155,7 +161,7 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["in_flight_tokens"], 5000)
         self.assertEqual(snap["in_flight_leases"], 1)
         self.assertEqual(snap["current_concurrency"], gate.current_concurrency)
-        self.assertEqual(snap["waiting_queue"], 0)
+        self.assertEqual(snap["waiting_queue_depth"], 0)
         await gate.release("req_1")
 
     async def test_background_request_waits_for_interactive_queue(self) -> None:
