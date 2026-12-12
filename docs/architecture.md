@@ -113,3 +113,35 @@ In production deployments, HAProxy typically fronts `llama-server` on the canoni
 - Completion paths (`/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/messages`, `/v1/responses`) route to `llama-gate` (`:1233`) with `option httpchk GET /health`.
 - Static Web UI assets, `/props`, `/slots`, `/tokenize`, and `/metrics` route straight to `llama-server` (`:1235`).
 - If `llama-gate` stops or fails health checks, HAProxy automatically falls back to the backup `llama-server` backend (`:1235`) so inference remains reachable during maintenance or upgrades.
+
+---
+
+## 7. Header Contract
+
+### Inbound headers honored
+
+| Header | Behavior |
+| --- | --- |
+| `session_id` | Case-insensitive; case-variant duplicates collapse to one canonical header. Values are sanitized: control-character values are dropped (treated as absent), surrounding whitespace is stripped, and values are capped at 256 characters. If absent or empty after sanitization, the gate injects a deterministic fallback `gate-sess-<sha256[:16]>` derived from `Authorization` / `x-api-key` (else the source address), so the same caller keeps one upstream session across requests. |
+| `x-client-request-id` | Case-insensitive; at most one non-empty value is forwarded (same sanitization as `session_id`: control-character values are dropped, capped at 256 characters). If absent, no fallback is generated — the header is simply not forwarded. |
+| `X-Llama-Gate-Priority` | `background` enters the background lane (gated completion paths only; see `LG-ADM-08`). |
+| `X-Llama-Gate-Queue-Timeout` | Per-request queue-timeout override (gated completion paths only). |
+
+### Forwarding & echo
+
+- All other request headers are forwarded upstream after filtering: RFC 7230 hop-by-hop headers, `Connection`-nominated headers, per-hop payload/routing headers (`Content-Length`, `Content-Encoding`, `Host`), and any `x-llama-gate-*` are stripped.
+- Upstream response headers are returned to the client after the same filtering; successful streaming responses (status < 400) add `Cache-Control: no-cache` and `X-Accel-Buffering: no` unless upstream already set them.
+- The gate echoes the gate-resolved `session_id` — and `x-client-request-id` when one was forwarded — back on every response class: successful gated responses (streaming and non-streaming), passthrough responses, admission 429 rejections, and 502 upstream errors. The gate-resolved value is authoritative: it overwrites any `session_id` / `x-client-request-id` echoed by upstream, so clients can always correlate a response with the session the gate actually used.
+
+### Gate-generated 429 diagnostics
+
+Admission rejections (`HTTP 429`) always carry:
+
+- `X-Llama-Gate-Reason: admission_timeout`
+- `X-Llama-Gate-Queue-Depth`: current waiter count (integer >= 0)
+- `X-Llama-Gate-Priority-Applied`: `interactive` or `background`
+- plus the dynamic `Retry-After` from section 4.
+
+**Precedence rule:** these headers are gate-owned. `filter_headers()` strips `x-llama-gate-*` in both proxy directions and the 429 headers dict is built fresh, so gate values always win — client-supplied or upstream `x-llama-gate-*` can neither spoof nor override them. Passthrough routes (`/v1/models`, `/props`, etc.) apply the same policy: client-supplied gate headers are stripped before forwarding, upstream gate headers are stripped before echoing, and the gate never adds or overwrites `x-llama-gate-*` headers there.
+
+A 429 returned by the upstream server itself passes through with the usual session echo but no gate diagnostics — any upstream-supplied `X-Llama-Gate-*` headers are stripped; those headers appear only on gate admission rejections.
