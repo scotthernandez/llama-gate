@@ -255,6 +255,144 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertIn("session_id", captured_headers)
             self.assertTrue(captured_headers["session_id"].startswith("gate-sess-"))
 
+    async def test_session_accounting_matches_forwarded_id(self) -> None:
+        """The gate's accounting record must carry the exact session id that
+        was forwarded upstream (asserted inside the upstream handler while
+        the lease is still held)."""
+        seen: list[tuple[str, dict[str, str]]] = []
+        gate_holder: dict[str, BasaltAdmissionGate] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            gate = gate_holder.get("gate")
+            accounting = dict(gate.session_by_call) if gate else {}
+            seen.append((request.headers.get("session_id", ""), accounting))
+            return httpx.Response(200, json={"ok": True})
+
+        cfg = GateConfig()
+        gate = BasaltAdmissionGate(cfg)
+        gate_holder["gate"] = gate
+        upstream_client = httpx.AsyncClient(
+            base_url=cfg.upstream_url,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(cfg, gate=gate, http_client=upstream_client)
+        proxy_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+
+        async with upstream_client, proxy_client:
+            resp = await proxy_client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "acct-session-1"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            forwarded_id, accounting = seen[-1]
+            self.assertEqual(forwarded_id, "acct-session-1")
+            self.assertIn("acct-session-1", accounting.values())
+            # Lease released after response; accounting record gone too.
+            gate.check_session_accounting()
+            self.assertEqual(len(gate.session_by_call), 0)
+
+    async def test_session_echo_on_responses_and_rejects(self) -> None:
+        """Resolved session id is echoed on 200 (streaming + non-streaming),
+        passthrough, 429, and 502 responses."""
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok"})
+            return httpx.Response(200, json={"ok": True})
+
+        # Non-streaming + streaming 200 echo, client-supplied id.
+        _, gate, up, client = self._make_client(ok_handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "echo-session"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("session_id"), "echo-session")
+
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers={"session_id": "echo-stream-session"},
+                json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("session_id"), "echo-stream-session")
+                await resp.aread()
+
+        # Fallback id echoed when client sent none.
+        _, gate, up, client = self._make_client(ok_handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            echoed = resp.headers.get("session_id", "")
+            self.assertTrue(echoed.startswith("gate-sess-"), echoed)
+
+        # Passthrough route echoes too.
+        _, gate, up, client = self._make_client(ok_handler)
+        async with up, client:
+            resp = await client.get(
+                "/v1/models",
+                headers={"session_id": "echo-passthrough"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("session_id"), "echo-passthrough")
+
+        # 429 reject carries the session id and writes no accounting record.
+        cfg = GateConfig(min_concurrency=1, max_concurrency=1, queue_timeout=0.05, fast_lane_max_tokens=0)
+        _, gate, up, client = self._make_client(ok_handler, config=cfg)
+        async with up, client:
+            await gate.acquire("held_slot", 500)
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "echo-reject-session"},
+                json={"messages": [{"role": "user", "content": "blocked"}]},
+            )
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(resp.headers.get("session_id"), "echo-reject-session")
+            self.assertNotIn("echo-reject-session", gate.session_by_call.values())
+            await gate.release("held_slot")
+
+        # 502 upstream error carries the session id.
+        def err_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        _, gate, up, client = self._make_client(err_handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "echo-502-session"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 502)
+            self.assertEqual(resp.headers.get("session_id"), "echo-502-session")
+            gate.check_session_accounting()
+            self.assertEqual(len(gate.session_by_call), 0)
+
+    async def test_session_accounting_no_leak_after_release(self) -> None:
+        """Repeated gated traffic leaves no session records behind."""
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True})
+
+        _, gate, up, client = self._make_client(ok_handler)
+        async with up, client:
+            for idx in range(5):
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={"messages": [{"role": "user", "content": f"req {idx}"}]},
+                )
+                self.assertEqual(resp.status_code, 200)
+            gate.check_session_accounting()
+            self.assertEqual(len(gate.session_by_call), 0)
+            self.assertEqual(len(gate.in_flight_leases), 0)
+
     async def test_custom_gated_paths(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"path": request.url.path})

@@ -37,6 +37,7 @@ class QueueEntry:
     enqueued_at: float
     is_background: bool = False
     queue_timeout: float | None = None
+    session_id: str | None = None
 
 
 class BasaltAdmissionGate:
@@ -63,6 +64,9 @@ class BasaltAdmissionGate:
         # Token budget tracking
         self.in_flight_tokens: int = 0
         self.in_flight_leases: dict[str, Lease] = {}
+        # Per-call accounting: resolved caller session id, keyed by call_id.
+        # Mirrors in_flight_leases; popped on release/reclaim so records never leak.
+        self.session_by_call: dict[str, str] = {}
 
         # AIMD concurrency control
         self.current_concurrency: int = config.min_concurrency
@@ -129,6 +133,7 @@ class BasaltAdmissionGate:
             ]
             for call_id in stale_ids:
                 lease = self.in_flight_leases.pop(call_id)
+                self.session_by_call.pop(call_id, None)
                 self.in_flight_tokens -= lease.estimated_tokens
                 self.metrics_reclaimed_total += 1
                 logger.warning(
@@ -180,7 +185,7 @@ class BasaltAdmissionGate:
 
         # Admit it
         self.waiting_queue.remove(entry)
-        self._admit_now(call_id, entry.estimated_tokens, entry.is_background)
+        self._admit_now(call_id, entry.estimated_tokens, entry.is_background, entry.session_id)
         self._cond.notify_all()
         return True
 
@@ -191,18 +196,24 @@ class BasaltAdmissionGate:
         *,
         is_background: bool = False,
         queue_timeout: float | None = None,
+        session_id: str | None = None,
     ) -> str:
         """
         Acquire admission for a request.
 
         Returns the call_id on success. Raises asyncio.TimeoutError if the
         request waits longer than queue_timeout without admission.
+
+        Args:
+            session_id: Resolved caller session id recorded for accounting
+                (attributability of budget consumption per caller). Popped
+                symmetrically on release/reclaim.
         """
         async with self._cond:
             # Fast lane: small requests bypass budget checks
             if estimated_tokens < self.config.fast_lane_max_tokens:
                 self.metrics_requests_total += 1
-                self._admit_now(call_id, estimated_tokens, is_background)
+                self._admit_now(call_id, estimated_tokens, is_background, session_id)
                 return call_id
 
             # Enqueue the request
@@ -214,6 +225,7 @@ class BasaltAdmissionGate:
                 queue_timeout=(
                     queue_timeout if queue_timeout is not None else self.config.queue_timeout
                 ),
+                session_id=session_id,
             )
             self.waiting_queue.append(entry)
             self.metrics_requests_total += 1
@@ -245,8 +257,9 @@ class BasaltAdmissionGate:
                 self.metrics_timeouts_total += 1
                 self._cond.notify_all()
                 logger.info(
-                    "Queue timeout for %s: waited %.1fs, queue_depth=%d",
+                    "Queue timeout for %s (session=%s): waited %.1fs, queue_depth=%d",
                     call_id,
+                    session_id or "-",
                     entry.queue_timeout,
                     len(self.waiting_queue),
                 )
@@ -263,7 +276,13 @@ class BasaltAdmissionGate:
                 )
                 raise
 
-    def _admit_now(self, call_id: str, estimated_tokens: int, is_background: bool) -> None:
+    def _admit_now(
+        self,
+        call_id: str,
+        estimated_tokens: int,
+        is_background: bool,
+        session_id: str | None = None,
+    ) -> None:
         """Admit a request immediately (must hold lock)."""
         lease = Lease(
             call_id=call_id,
@@ -272,10 +291,13 @@ class BasaltAdmissionGate:
         )
         self.in_flight_leases[call_id] = lease
         self.in_flight_tokens += estimated_tokens
+        if session_id:
+            self.session_by_call[call_id] = session_id
 
         logger.debug(
-            "Admitted %s: tokens=%d, in_flight_tokens=%d/%d, concurrency=%d/%d",
+            "Admitted %s (session=%s): tokens=%d, in_flight_tokens=%d/%d, concurrency=%d/%d",
             call_id,
+            session_id or "-",
             estimated_tokens,
             self.in_flight_tokens,
             self.config.token_budget,
@@ -314,7 +336,7 @@ class BasaltAdmissionGate:
                 break
 
             self.waiting_queue.pop(0)
-            self._admit_now(entry.call_id, entry.estimated_tokens, entry.is_background)
+            self._admit_now(entry.call_id, entry.estimated_tokens, entry.is_background, entry.session_id)
             # Notify all waiters (not just one) since multiple may now be admissible
             self._cond.notify_all()
 
@@ -334,6 +356,7 @@ class BasaltAdmissionGate:
             if lease is None:
                 return  # Already released or reclaimed
 
+            self.session_by_call.pop(call_id, None)
             self.in_flight_tokens -= lease.estimated_tokens
             if ttft is not None:
                 lease.ttft = ttft
@@ -399,6 +422,18 @@ class BasaltAdmissionGate:
                 self.current_concurrency,
                 itl,
                 self.config.itl_ceiling_s,
+            )
+
+    def check_session_accounting(self) -> None:
+        """Verify no session accounting records leaked past lease lifetime.
+
+        Diagnostic helper (used by tests): every key in ``session_by_call``
+        must have a matching live lease.
+        """
+        leaked = set(self.session_by_call.keys()) - set(self.in_flight_leases.keys())
+        if leaked:
+            raise AssertionError(
+                f"leaked session accounting records (no matching lease): {sorted(leaked)}"
             )
 
     def snapshot(self) -> dict[str, object]:

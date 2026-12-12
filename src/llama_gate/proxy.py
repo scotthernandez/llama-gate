@@ -114,9 +114,34 @@ def _apply_session_headers(forward: dict[str, str], request: Request) -> dict[st
     return forward
 
 
-def _bad_gateway_response(exc: Exception) -> JSONResponse:
+def _echo_session_headers(
+    resp_headers: dict[str, str],
+    session_id: str,
+    request_id: str | None,
+) -> dict[str, str]:
+    """Surface the resolved session id on an outbound response so clients and
+    Basalt can correlate spend. Mirrors the headers sent upstream; the gate's
+    resolved value is authoritative even if upstream echoed something else.
+    """
+    resp_headers["session_id"] = session_id
+    if request_id is not None:
+        resp_headers["x-client-request-id"] = request_id
+    return resp_headers
+
+
+def _bad_gateway_response(
+    exc: Exception,
+    session_id: str | None = None,
+    request_id: str | None = None,
+) -> JSONResponse:
+    headers: dict[str, str] = {}
+    if session_id is not None:
+        headers["session_id"] = session_id
+    if request_id is not None:
+        headers["x-client-request-id"] = request_id
     return JSONResponse(
         status_code=502,
+        headers=headers or None,
         content={
             "error": {
                 "message": f"Upstream inference server error: {exc}",
@@ -352,32 +377,50 @@ def create_app(
             body.pop("x_queue_timeout", None)
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
+        # Resolve the caller session id BEFORE admission so the gate's
+        # accounting record carries the exact id that will be forwarded
+        # upstream and echoed on the response.
+        forward_headers = _apply_session_headers(
+            filter_headers(request.headers.items()), request
+        )
+        session_id = forward_headers["session_id"]
+        client_request_id = forward_headers.get("x-client-request-id")
+
         try:
             await active_gate.acquire(
                 call_id,
                 tokens,
                 is_background=(priority == "background"),
                 queue_timeout=req_timeout,
+                session_id=session_id,
             )
         except asyncio.TimeoutError:
             retry_after = _dynamic_retry_after(active_gate)
             effective_to = req_timeout if req_timeout is not None else active_gate.config.queue_timeout
             logger.warning(
-                "Admission timeout for %s after %.1fs (priority=%s, queue_depth=%d) | Returning 429 with Retry-After: %ds",
+                "Admission timeout for %s (session=%s) after %.1fs (priority=%s, queue_depth=%d) | Returning 429 with Retry-After: %ds",
                 call_id,
+                session_id,
                 effective_to,
                 priority,
                 len(active_gate.waiting_queue),
                 retry_after,
             )
+            # Rejected before any upstream call: no accounting record is
+            # written (admission was never granted); the timeout log above is
+            # the explicit skip reason.
+            reject_headers = {
+                "Retry-After": str(retry_after),
+                "X-Llama-Gate-Reason": "admission_timeout",
+                "X-Llama-Gate-Queue-Depth": str(len(active_gate.waiting_queue)),
+                "X-Llama-Gate-Priority-Applied": priority,
+                "session_id": session_id,
+            }
+            if client_request_id is not None:
+                reject_headers["x-client-request-id"] = client_request_id
             return JSONResponse(
                 status_code=429,
-                headers={
-                    "Retry-After": str(retry_after),
-                    "X-Llama-Gate-Reason": "admission_timeout",
-                    "X-Llama-Gate-Queue-Depth": str(len(active_gate.waiting_queue)),
-                    "X-Llama-Gate-Priority-Applied": priority,
-                },
+                headers=reject_headers,
                 content={
                     "error": {
                         "message": (
@@ -391,9 +434,6 @@ def create_app(
                 },
             )
 
-        forward_headers = _apply_session_headers(
-            filter_headers(request.headers.items()), request
-        )
         target_url = _target_path(request)
 
         if is_streaming:
@@ -409,12 +449,16 @@ def create_app(
             except httpx.HTTPError as exc:
                 await active_gate.release(call_id)
                 logger.warning("Upstream stream connect error for %s: %s", call_id, exc)
-                return _bad_gateway_response(exc)
+                return _bad_gateway_response(exc, session_id, client_request_id)
             except BaseException:
                 await active_gate.release(call_id)
                 raise
 
-            resp_headers = filter_headers(upstream_resp.headers.items())
+            resp_headers = _echo_session_headers(
+                filter_headers(upstream_resp.headers.items()),
+                session_id,
+                client_request_id,
+            )
             content_type = None
             for header_name in list(resp_headers):
                 if header_name.lower() == "content-type":
@@ -441,7 +485,11 @@ def create_app(
                 headers=forward_headers,
                 content=raw_body,
             )
-            resp_headers = filter_headers(resp.headers.items())
+            resp_headers = _echo_session_headers(
+                filter_headers(resp.headers.items()),
+                session_id,
+                client_request_id,
+            )
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
@@ -449,7 +497,7 @@ def create_app(
             )
         except httpx.HTTPError as exc:
             logger.warning("Upstream request error for %s: %s", call_id, exc)
-            return _bad_gateway_response(exc)
+            return _bad_gateway_response(exc, session_id, client_request_id)
         finally:
             await active_gate.release(call_id)
 
@@ -471,6 +519,8 @@ def create_app(
         forward_headers = _apply_session_headers(
             filter_headers(request.headers.items()), request
         )
+        session_id = forward_headers["session_id"]
+        client_request_id = forward_headers.get("x-client-request-id")
 
         try:
             resp = await client.request(
@@ -479,13 +529,17 @@ def create_app(
                 headers=forward_headers,
                 content=raw_body if raw_body else None,
             )
-            resp_headers = filter_headers(resp.headers.items())
+            resp_headers = _echo_session_headers(
+                filter_headers(resp.headers.items()),
+                session_id,
+                client_request_id,
+            )
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
                 headers=resp_headers,
             )
         except httpx.HTTPError as exc:
-            return _bad_gateway_response(exc)
+            return _bad_gateway_response(exc, session_id, client_request_id)
 
     return app
