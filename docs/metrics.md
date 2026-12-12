@@ -21,6 +21,7 @@ When upstream `llama-server` exposes `/metrics` (enabled via `--metrics` on `lla
 | `llama_gate_last_itl_sample_seconds` | `gauge` | — | Most recent measured inter-token latency sample. |
 | `llama_gate_waiting_requests` | `gauge` | — | Number of requests currently queued in gate. |
 | `llama_gate_requests_total` | `counter` | — | Total number of admission requests received. |
+| `llama_gate_fast_lane_total` | `counter` | — | Total admissions granted via the fast lane (small non-thinking requests that bypassed budget/concurrency checks). |
 | `llama_gate_reclaimed_leases_total` | `counter` | — | Total leases forcibly reclaimed by watchdog. |
 | `llama_gate_queue_timeouts_total` | `counter` | — | Total requests that timed out waiting in admission queue. |
 

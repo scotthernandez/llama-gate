@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .config import DEFAULT_GATED_PATHS, GateConfig
-from .gate import BasaltAdmissionGate
+from .gate import BasaltAdmissionGate, detect_thinking_request
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_gate_metrics
 from .tokens import estimate_prompt_tokens
 
@@ -173,6 +173,23 @@ def _bad_gateway_response(
             }
         },
     )
+
+
+def _extract_max_tokens(body: dict) -> int:
+    """Requested completion budget for the fast-lane size estimate.
+
+    Reads ``max_tokens`` then ``max_completion_tokens`` (first positive int
+    wins); absent/invalid values count as 0.
+    """
+    for key in ("max_tokens", "max_completion_tokens"):
+        value = body.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, float) and value.is_integer() and value > 0:
+            return int(value)
+    return 0
 
 
 def _dynamic_retry_after(gate: BasaltAdmissionGate, base: float = 1.0) -> int:
@@ -374,6 +391,12 @@ def create_app(
         is_streaming = bool(body.get("stream", False))
         tokens = estimate_prompt_tokens(body, chars_per_token=cfg.chars_per_token)
 
+        # Fast-lane inputs (task t_63668bab): requested completion budget and
+        # thinking/reasoning detection. Thinking requests never take the fast
+        # lane; see gate.detect_thinking_request for the detection rule.
+        max_tokens = _extract_max_tokens(body)
+        is_thinking = detect_thinking_request(body)
+
         raw_priority = request.headers.get("x-llama-gate-priority")
         if raw_priority is None and isinstance(body.get("x_priority"), str):
             raw_priority = body.get("x_priority")
@@ -416,6 +439,8 @@ def create_app(
                 is_background=(priority == "background"),
                 queue_timeout=req_timeout,
                 session_id=session_id,
+                is_thinking=is_thinking,
+                max_tokens=max_tokens,
             )
         except asyncio.TimeoutError:
             retry_after = _dynamic_retry_after(active_gate)

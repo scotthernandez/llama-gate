@@ -135,6 +135,7 @@ class GateConfig:
     max_concurrency: int = 4
     itl_ceiling_s: float = 0.035
     fast_lane_max_tokens: int = 8_000
+    fast_lane_enabled: bool = True
     # --- DEPRECATED /slots-derived settings (kept loadable; removal pending) ---
     deep_threshold: int = 50_000
     deep_threshold_explicit: bool = False
@@ -354,6 +355,9 @@ class GateConfig:
         fast_lane_max_tokens, _ = _parse_int(
             env, "LLAMA_GATE_FAST_LANE_MAX_TOKENS", cls.fast_lane_max_tokens
         )
+        fast_lane_enabled = _parse_bool(
+            env, "LLAMA_GATE_FAST_LANE_ENABLED", cls.fast_lane_enabled
+        )
         deep_threshold, deep_explicit = _parse_int(
             env, "LLAMA_GATE_DEEP_THRESHOLD", cls.deep_threshold
         )
@@ -435,6 +439,7 @@ class GateConfig:
             max_concurrency=max_concurrency,
             itl_ceiling_s=itl_ceiling_s,
             fast_lane_max_tokens=fast_lane_max_tokens,
+            fast_lane_enabled=fast_lane_enabled,
             deep_threshold=deep_threshold,
             deep_threshold_explicit=deep_explicit,
             deep_threshold_ratio=deep_threshold_ratio,

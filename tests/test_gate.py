@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from dataclasses import replace
 
 from llama_gate.config import GateConfig
-from llama_gate.gate import BasaltAdmissionGate
+from llama_gate.gate import BasaltAdmissionGate, Lease, detect_thinking_request
 
 
 class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
@@ -262,6 +263,163 @@ class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
         out = render_gate_metrics(gate)
         self.assertIn("llama_gate_active_slots", out)
         self.assertIn("llama_gate_in_flight_leases", out)
+
+
+class TestFastLane(unittest.IsolatedAsyncioTestCase):
+    """Fast lane (task t_63668bab): small non-thinking requests bypass
+    the token budget and AIMD concurrency machinery."""
+
+    def _saturated_gate(self, **overrides) -> BasaltAdmissionGate:
+        """Gate whose token budget and concurrency slot are fully consumed
+        by a held lease, so only fast-lane (or idle-bypass-free) admission
+        can get through."""
+        config = replace(
+            GateConfig(
+                token_budget=10_000,
+                min_concurrency=1,
+                max_concurrency=1,
+                queue_timeout=0.2,
+            ),
+            **overrides,
+        )
+        gate = BasaltAdmissionGate(config)
+        gate.in_flight_tokens = 9_000
+        gate.in_flight_leases["holder"] = Lease(
+            call_id="holder", estimated_tokens=9_000, acquired_at=time.monotonic()
+        )
+        return gate
+
+    async def test_2k_non_thinking_admitted_under_saturation(self):
+        """Acceptance: a 2K-token non-thinking request is admitted without
+        waiting on the budget, even with budget and concurrency exhausted."""
+        gate = self._saturated_gate()
+        call_id = await asyncio.wait_for(
+            gate.acquire("call-fast", 2_000, is_thinking=False),
+            timeout=5.0,
+        )
+        self.assertEqual(call_id, "call-fast")
+        self.assertIn("call-fast", gate.in_flight_leases)
+        self.assertEqual(gate.metrics_fast_lane_total, 1)
+        self.assertEqual(gate.metrics_requests_total, 1)
+        self.assertEqual(gate.metrics_timeouts_total, 0)
+        await gate.release("call-fast")
+        await gate.release("holder")
+
+    async def test_2k_thinking_request_not_fast_laned(self):
+        """Acceptance: a 2K-token thinking request is NOT admitted under
+        saturation — it queues and times out like any queued request."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-think", 2_000, is_thinking=True)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        self.assertEqual(gate.metrics_requests_total, 1)
+        self.assertEqual(gate.metrics_timeouts_total, 1)
+        await gate.release("holder")
+
+    async def test_8k_request_not_fast_laned(self):
+        """Acceptance: an 8K+ request is NOT fast-laned (threshold is strict
+        inequality: 8000 is not < 8000)."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-big", 8_000, is_thinking=False)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        await gate.release("holder")
+
+    async def test_max_tokens_counts_toward_size_estimate(self):
+        """Size estimate = prompt tokens + requested completion budget:
+        a 2K prompt with a 7K max_tokens is 9K >= threshold, so no fast lane."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-big2", 2_000, is_thinking=False, max_tokens=7_000)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        await gate.release("holder")
+
+    async def test_toggle_disabled(self):
+        """Acceptance: fast_lane_enabled=False routes everything through the
+        queue/budget machinery (Phase 4 kill switch)."""
+        gate = self._saturated_gate(fast_lane_enabled=False)
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-off", 2_000, is_thinking=False)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        self.assertEqual(gate.metrics_timeouts_total, 1)
+        await gate.release("holder")
+
+    async def test_fast_lane_counted_in_metrics_and_snapshot(self):
+        """Fast-lane admissions increment requests_total AND the dedicated
+        fast-lane counter, and surface in the snapshot."""
+        gate = self._saturated_gate()
+        await gate.acquire("call-m", 2_000, is_thinking=False, session_id="sess-m")
+        snap = gate.snapshot()
+        self.assertEqual(snap["metrics_requests_total"], 1)
+        self.assertEqual(snap["metrics_fast_lane_total"], 1)
+        # Session accounting intact on the fast lane
+        self.assertEqual(gate.session_by_call.get("call-m"), "sess-m")
+        await gate.release("call-m")
+        await gate.release("holder")
+
+
+class TestDetectThinkingRequest(unittest.TestCase):
+    """Unit tests for the documented thinking/reasoning detection rule."""
+
+    def test_absent_flags_not_thinking(self):
+        self.assertFalse(detect_thinking_request({"messages": []}))
+        self.assertFalse(detect_thinking_request({}))
+
+    def test_non_mapping_not_thinking(self):
+        self.assertFalse(detect_thinking_request(None))
+        self.assertFalse(detect_thinking_request("chat"))
+        self.assertFalse(detect_thinking_request(["messages"]))
+
+    def test_chat_template_kwargs_enable_thinking(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": True}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": False}})
+        )
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": "true"}})
+        )
+
+    def test_chat_template_kwargs_thinking_and_reasoning(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"thinking": True}})
+        )
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning": "on"}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"thinking": False}})
+        )
+
+    def test_reasoning_effort(self):
+        self.assertTrue(detect_thinking_request({"reasoning_effort": "high"}))
+        self.assertTrue(detect_thinking_request({"reasoning_effort": "medium"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "none"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "OFF"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "disabled"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "false"}))
+
+    def test_chat_template_kwargs_reasoning_effort(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning_effort": "low"}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning_effort": "none"}})
+        )
+
+    def test_top_level_reasoning_dict(self):
+        self.assertTrue(detect_thinking_request({"reasoning": {"enabled": True}}))
+        self.assertFalse(detect_thinking_request({"reasoning": {"enabled": False}}))
+        self.assertTrue(detect_thinking_request({"reasoning": {"effort": "high"}}))
+        self.assertFalse(detect_thinking_request({"reasoning": {"effort": "off"}}))
+        self.assertTrue(detect_thinking_request({"thinking": {"enabled": True}}))
+
+    def test_top_level_string_values(self):
+        self.assertTrue(detect_thinking_request({"reasoning": "auto"}))
+        self.assertTrue(detect_thinking_request({"thinking": "enabled"}))
+        self.assertFalse(detect_thinking_request({"thinking": ""}))
+        self.assertFalse(detect_thinking_request({"reasoning": "  "}))
 
 
 if __name__ == "__main__":

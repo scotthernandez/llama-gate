@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from .config import GateConfig
@@ -38,6 +39,71 @@ class QueueEntry:
     is_background: bool = False
     queue_timeout: float | None = None
     session_id: str | None = None
+
+
+# --- Fast-lane thinking/reasoning detection (task t_63668bab) ---------------
+
+# Reasoning-effort values that explicitly request NO reasoning. Anything else
+# (medium/high/xhigh, or any unknown value) is treated as thinking.
+_NO_REASONING_EFFORTS = frozenset({"none", "off", "disabled", "false"})
+
+
+def _effort_is_thinking(value: object) -> bool:
+    """True unless ``value`` is a string naming an explicit no-reasoning effort."""
+    if isinstance(value, str) and value.strip().lower() in _NO_REASONING_EFFORTS:
+        return False
+    return True
+
+
+def detect_thinking_request(body: object) -> bool:
+    """Detect whether a request body asks for reasoning/thinking output.
+
+    Detection rule (documented; conservative — unknown shapes count as
+    thinking so they never take the fast lane):
+
+    1. ``chat_template_kwargs.enable_thinking`` / ``thinking`` / ``reasoning``
+       set to a truthy value (bool or non-empty string) -> thinking.
+    2. ``reasoning_effort`` present and not an explicit no-reasoning value
+       (``none``/``off``/``disabled``/``false``, case-insensitive) -> thinking.
+    3. ``chat_template_kwargs.reasoning_effort`` with the same rule.
+    4. Top-level ``reasoning`` / ``thinking`` dict with a truthy
+       ``enabled`` / ``effort`` member -> thinking.
+    5. A ``reasoning`` / ``thinking`` key holding a non-empty string ->
+       thinking.
+
+    Absent keys and non-mapping bodies are NOT thinking.
+    """
+    if not isinstance(body, Mapping):
+        return False
+
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, Mapping):
+        for key in ("enable_thinking", "thinking", "reasoning"):
+            value = ctk.get(key)
+            if isinstance(value, bool):
+                if value:
+                    return True
+            elif isinstance(value, str) and value.strip():
+                return True
+        if "reasoning_effort" in ctk and _effort_is_thinking(ctk["reasoning_effort"]):
+            return True
+
+    if "reasoning_effort" in body and _effort_is_thinking(body["reasoning_effort"]):
+        return True
+
+    for key in ("reasoning", "thinking"):
+        value = body.get(key)
+        if isinstance(value, Mapping):
+            enabled = value.get("enabled")
+            if isinstance(enabled, bool):
+                if enabled:
+                    return True
+            if "effort" in value and _effort_is_thinking(value["effort"]):
+                return True
+        elif isinstance(value, str) and value.strip():
+            return True
+
+    return False
 
 
 class BasaltAdmissionGate:
@@ -82,6 +148,7 @@ class BasaltAdmissionGate:
         self.metrics_requests_total: int = 0
         self.metrics_timeouts_total: int = 0
         self.metrics_reclaimed_total: int = 0
+        self.metrics_fast_lane_total: int = 0
 
         # Watchdog task
         self._watchdog_task: asyncio.Task | None = None
@@ -197,6 +264,8 @@ class BasaltAdmissionGate:
         is_background: bool = False,
         queue_timeout: float | None = None,
         session_id: str | None = None,
+        is_thinking: bool = False,
+        max_tokens: int = 0,
     ) -> str:
         """
         Acquire admission for a request.
@@ -208,11 +277,25 @@ class BasaltAdmissionGate:
             session_id: Resolved caller session id recorded for accounting
                 (attributability of budget consumption per caller). Popped
                 symmetrically on release/reclaim.
+            is_thinking: True when the request asks for reasoning/thinking
+                output (see detect_thinking_request); thinking requests never
+                take the fast lane.
+            max_tokens: Requested completion budget (max_tokens /
+                max_completion_tokens); added to estimated_tokens for the
+                fast-lane size estimate.
         """
         async with self._cond:
-            # Fast lane: small requests bypass budget checks
-            if estimated_tokens < self.config.fast_lane_max_tokens:
+            # Fast lane (Phase 4 prep): small, non-thinking requests bypass
+            # the token budget and AIMD concurrency machinery entirely.
+            # Size estimate = prompt tokens + requested completion budget.
+            # Thinking/reasoning requests never take the fast lane.
+            if (
+                self.config.fast_lane_enabled
+                and not is_thinking
+                and estimated_tokens + max_tokens < self.config.fast_lane_max_tokens
+            ):
                 self.metrics_requests_total += 1
+                self.metrics_fast_lane_total += 1
                 self._admit_now(call_id, estimated_tokens, is_background, session_id)
                 return call_id
 
@@ -451,4 +534,5 @@ class BasaltAdmissionGate:
             "metrics_requests_total": self.metrics_requests_total,
             "metrics_timeouts_total": self.metrics_timeouts_total,
             "metrics_reclaimed_total": self.metrics_reclaimed_total,
+            "metrics_fast_lane_total": self.metrics_fast_lane_total,
         }

@@ -45,7 +45,8 @@ This specification defines the configuration contract, normative runtime behavio
 | `min_concurrency` | `LLAMA_GATE_MIN_CONCURRENCY` | — | `1` | Integer `>= 1` (AIMD concurrency floor) |
 | `max_concurrency` | `LLAMA_GATE_MAX_CONCURRENCY` | — | `4` | Integer `>= 1` and `>= min_concurrency` (AIMD concurrency ceiling) |
 | `itl_ceiling_s` | `LLAMA_GATE_ITL_CEILING_S` | — | `0.035` | Float `> 0` (inter-token latency ceiling in seconds for AIMD growth) |
-| `fast_lane_max_tokens` | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `8000` | Integer `>= 0` (requests estimated below this bypass budget checks) |
+| `fast_lane_max_tokens` | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `8000` | Integer `>= 0` (requests whose prompt-token estimate plus requested completion budget is below this bypass budget checks) |
+| `fast_lane_enabled` | `LLAMA_GATE_FAST_LANE_ENABLED` | — | `True` | Boolean; when `False`, no request takes the fast lane (Phase 4 kill switch) |
 | `deep_threshold` | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `50000` (or auto) | Integer `> 0` — **deprecated** (`/slots`-derived; unused under Basalt admission) |
 | `deep_threshold_explicit` | — | — | `False` | Boolean; `True` when `LLAMA_GATE_DEEP_THRESHOLD` or `--deep-threshold` is supplied |
 | `deep_threshold_ratio` | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `0.38` | Float in `(0.0, 1.0]` |
@@ -103,7 +104,7 @@ This specification defines the configuration contract, normative runtime behavio
 - **`LG-TOK-03` (Malformed Payload Fallback):** Malformed or non-object request bodies do **not** fail in the gate; they estimate `0` tokens, default `stream=False`, and forward raw bytes unchanged to upstream.
 
 ### 3.2 Admission Control & Anti-Starvation (`BasaltAdmissionGate`)
-- **`LG-ADM-01` (Fast Lane & Idle Bypass):** Requests with `estimated_tokens < fast_lane_max_tokens` are admitted immediately, bypassing budget and concurrency checks. Additionally, when `in_flight_leases` is empty, the next queued request is admitted unconditionally (idle bypass) so a solo oversized request (e.g. 165k–192k tokens vs. a 160k budget) runs instead of 429-looping forever.
+- **`LG-ADM-01` (Fast Lane & Idle Bypass):** When `fast_lane_enabled` is `True`, a request whose size estimate — prompt-token estimate (`chars_per_token` heuristic over the rendered messages) **plus** the requested completion budget (`max_tokens` / `max_completion_tokens`, first positive integer value wins, `0` when absent) — is strictly below `fast_lane_max_tokens` **and** which is not a thinking/reasoning request is admitted immediately, bypassing budget and concurrency checks (`metrics_fast_lane_total` increments; the request is still counted in `metrics_requests_total` and still receives the standard diagnostic headers if it is ever rejected). Thinking detection (conservative — unknown shapes count as thinking): `chat_template_kwargs.enable_thinking`/`thinking`/`reasoning` truthy, `reasoning_effort` present and not an explicit no-reasoning value (`none`/`off`/`disabled`/`false`, case-insensitive), `chat_template_kwargs.reasoning_effort` likewise, or a top-level `reasoning`/`thinking` dict with truthy `enabled`/non-off `effort` or a non-empty string value. Additionally, when `in_flight_leases` is empty, the next queued request is admitted unconditionally (idle bypass) so a solo oversized request (e.g. 165k–192k tokens vs. a 160k budget) runs instead of 429-looping forever.
 - **`LG-ADM-02` (Token Budget & AIMD Concurrency):** A queued request is admitted iff `len(in_flight_leases) < current_concurrency` and `in_flight_tokens + estimated_tokens <= token_budget`. `current_concurrency` starts at `min_concurrency` and is adjusted by ITL-driven AIMD (see `LG-ADM-06`).
 - **`LG-ADM-03` (FIFO Anti-Starvation):** Every arriving gated request enters `waiting_queue` in arrival order; admission scans the queue front-to-back and background requests never jump ahead of interactive waiters.
 - **`LG-ADM-04` (Bounded Queue Timeout & `429` Backpressure):** Using `time.monotonic()`, if a request waits longer than its effective `queue_timeout` (per-request override or config default; `0.0` fails fast) without admission, `metrics_timeouts_total` increments, the waiter is removed, remaining waiters are notified, and `llama-gate` returns **HTTP `429`** with clamped integer header `Retry-After` (`[retry_after_min, retry_after_max]`) and OpenAI-style JSON error payload `{"error": {"type": "rate_limit_error", "code": 429, "retry_after": <int>, ...}}`.
@@ -128,6 +129,7 @@ This specification defines the configuration contract, normative runtime behavio
 - **`LG-OBS-02` (Merged Prometheus `/metrics`):** `GET /metrics` fetches upstream `/metrics` (`probe_timeout`, fail-open) and appends `llama_gate_*` exposition metrics (`text/plain; version=0.0.4; charset=utf-8`):
   - `llama_gate_active_slots` (compatibility alias of `llama_gate_in_flight_leases`; retained for Grafana/mcp consumers during cutover)
   - `llama_gate_current_concurrency`
+  - `llama_gate_fast_lane_total`
   - `llama_gate_in_flight_leases`
   - `llama_gate_in_flight_tokens`
   - `llama_gate_itl_ceiling_seconds`

@@ -7,7 +7,7 @@ import unittest
 import httpx
 
 from llama_gate.config import GateConfig
-from llama_gate.gate import BasaltAdmissionGate
+from llama_gate.gate import BasaltAdmissionGate, Lease
 from llama_gate.metrics import PROMETHEUS_CONTENT_TYPE
 from llama_gate.proxy import create_app
 
@@ -889,6 +889,120 @@ class TestSessionHeaderSanitization(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(seen[0]["x-client-request-id"]), 256)
             self.assertEqual(len(resp.headers["session_id"]), 256)
             self.assertEqual(len(resp.headers["x-client-request-id"]), 256)
+
+
+class TestFastLaneProxy(unittest.IsolatedAsyncioTestCase):
+    """End-to-end fast-lane behavior through the proxy admission path
+    (task t_63668bab)."""
+
+    def _make_saturated_client(self, handler, *, config: GateConfig | None = None):
+        """Client whose gate has its token budget and concurrency slot fully
+        consumed by a held lease, so only fast-lane admission can pass."""
+        cfg = config or GateConfig(
+            token_budget=10_000,
+            min_concurrency=1,
+            max_concurrency=1,
+            queue_timeout=0.2,
+        )
+        gate = BasaltAdmissionGate(cfg)
+        gate.in_flight_tokens = 9_000
+        gate.in_flight_leases["holder"] = Lease(
+            call_id="holder", estimated_tokens=9_000, acquired_at=asyncio.get_event_loop().time()
+        )
+        upstream_client = httpx.AsyncClient(
+            base_url=cfg.upstream_url,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(cfg, gate=gate, http_client=upstream_client)
+        proxy_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+        return gate, upstream_client, proxy_client
+
+    async def test_small_non_thinking_admitted_under_saturation(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        gate, up, client = self._make_saturated_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(gate.metrics_fast_lane_total, 1)
+            self.assertEqual(gate.metrics_requests_total, 1)
+            self.assertEqual(gate.metrics_timeouts_total, 0)
+            # Lease released after the response completes
+            self.assertEqual(len(gate.in_flight_leases), 1)  # only the holder remains
+
+    async def test_thinking_request_gets_429_with_diagnostics_under_saturation(self):
+        """Acceptance: a thinking request is NOT fast-laned; when it is
+        rejected it still receives the full diagnostic header set."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        gate, up, client = self._make_saturated_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "think hard"}],
+                    "chat_template_kwargs": {"enable_thinking": True},
+                },
+            )
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(gate.metrics_fast_lane_total, 0)
+            self.assertEqual(gate.metrics_timeouts_total, 1)
+            # Diagnostic headers present on the rejection (LiteLLM consistency)
+            self.assertEqual(resp.headers.get("x-llama-gate-reason"), "admission_timeout")
+            self.assertIn("retry-after", resp.headers)
+            self.assertIn("x-llama-gate-queue-depth", resp.headers)
+            self.assertIn("x-llama-gate-priority-applied", resp.headers)
+
+    async def test_toggle_disabled_routes_through_queue(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        cfg = GateConfig(
+            token_budget=10_000,
+            min_concurrency=1,
+            max_concurrency=1,
+            queue_timeout=0.2,
+            fast_lane_enabled=False,
+        )
+        gate, up, client = self._make_saturated_client(handler, config=cfg)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(gate.metrics_fast_lane_total, 0)
+            self.assertEqual(resp.headers.get("x-llama-gate-reason"), "admission_timeout")
+
+    async def test_large_request_not_fast_laned(self):
+        """An 8K+ request is not fast-laned even when non-thinking."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok"})
+
+        gate, up, client = self._make_saturated_client(handler)
+        async with up, client:
+            # 9K-token prompt via max_tokens budget: 1K prompt + 8K completion
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "x" * 4_000}],
+                    "max_tokens": 8_000,
+                },
+            )
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(gate.metrics_fast_lane_total, 0)
 
 
 if __name__ == "__main__":
