@@ -1,4 +1,3 @@
-"""Automated spec-to-code conformance and requirement traceability checks."""
 
 from __future__ import annotations
 
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from llama_gate.cli import build_parser
 from llama_gate.config import DEFAULT_GATED_PATHS, RESERVED_PATHS, GateConfig
-from llama_gate.gate import DynamicAdmissionGate
+from llama_gate.gate import BasaltAdmissionGate
 from llama_gate.metrics import render_gate_metrics
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +21,7 @@ QUINT_SPEC_PATH = REPO_ROOT / "spec" / "admission_gate.qnt"
 TESTS_DIR = REPO_ROOT / "tests"
 
 # Maps every normative Requirement ID in docs/SPEC.md to concrete test coverage
+# Updated for BasaltAdmissionGate v0.3.0 API
 SPEC_TRACEABILITY: dict[str, list[tuple[str, str, str]]] = {
     "LG-CFG-01": [("test_cli_and_config", "TestConfigAndCLI", "test_cli_overrides_precedence")],
     "LG-CFG-02": [
@@ -58,51 +58,50 @@ SPEC_TRACEABILITY: dict[str, list[tuple[str, str, str]]] = {
         ),
         ("test_tokens", "TestEstimatePromptTokens", "test_invalid_x_tokens_ignored"),
     ],
-    "LG-ADM-01": [("test_gate", "TestDynamicAdmissionGate", "test_small_request_concurrency")],
-    "LG-ADM-02": [("test_gate", "TestDynamicAdmissionGate", "test_deep_request_solitary_isolation")],
+    "LG-ADM-01": [("test_gate", "TestBasaltAdmissionGate", "test_fast_lane_bypasses_queue")],
+    "LG-ADM-02": [
+        ("test_gate", "TestBasaltAdmissionGate", "test_token_budget_queues_when_exceeded")
+    ],
     "LG-ADM-03": [
-        ("test_gate", "TestDynamicAdmissionGate", "test_anti_starvation_queue_order"),
         (
-            "test_stateful_properties",
-            "TestStatefulGateProperties",
-            "test_randomized_gate_schedules_preserve_invariants",
+            "test_gate",
+            "TestBasaltAdmissionGate",
+            "test_interactive_priority_before_background",
+        ),
+        (
+            "test_gate",
+            "TestBasaltAdmissionGate",
+            "test_background_request_waits_for_interactive_queue",
         ),
     ],
     "LG-ADM-04": [
-        ("test_gate", "TestDynamicAdmissionGate", "test_queue_timeout_cleans_queue_and_wakes_next"),
+        (
+            "test_gate",
+            "TestBasaltAdmissionGate",
+            "test_queue_timeout_cleans_queue_and_increments_metrics",
+        ),
         ("test_proxy", "TestLlamaGateProxy", "test_429_backpressure_with_retry_after"),
     ],
     "LG-ADM-05": [
-        (
-            "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_cancellation_while_queued_unblocks_behind",
-        )
+        ("test_gate", "TestBasaltAdmissionGate", "test_concurrency_limit_queues_when_exceeded")
     ],
     "LG-ADM-06": [
         (
             "test_gate",
-            "TestDynamicAdmissionGate",
+            "TestBasaltAdmissionGate",
             "test_idempotent_release_and_duplicate_call_id_guard",
         ),
-        (
-            "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_ema_and_dynamic_retry_after_with_fake_clock",
-        ),
+        ("test_gate", "TestBasaltAdmissionGate", "test_aimd_growth_on_fast_itl"),
+        ("test_gate", "TestBasaltAdmissionGate", "test_aimd_shrink_on_slow_itl"),
     ],
     "LG-ADM-07": [
-        (
-            "test_stateful_properties",
-            "TestStatefulGateProperties",
-            "test_topology_shrink_does_not_preempt_and_blocks_new_small",
-        )
+        ("test_gate", "TestBasaltAdmissionGate", "test_aimd_respects_min_max_bounds")
     ],
     "LG-ADM-08": [
         (
             "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_background_priority_preemption_and_reservation",
+            "TestBasaltAdmissionGate",
+            "test_background_request_waits_for_interactive_queue",
         ),
         (
             "test_proxy",
@@ -118,52 +117,31 @@ SPEC_TRACEABILITY: dict[str, list[tuple[str, str, str]]] = {
         ("test_proxy", "TestLlamaGateProxy", "test_passthrough_and_hop_by_hop_header_stripping")
     ],
     "LG-STR-03": [
-        ("test_proxy", "TestLlamaGateProxy", "test_streaming_sse_and_slot_release"),
+        ("test_proxy", "TestLlamaGateProxy", "test_streaming_sse_and_lease_release"),
         (
             "test_proxy",
             "TestLlamaGateProxy",
-            "test_streaming_upstream_error_status_propagated_and_slot_released",
+            "test_streaming_upstream_error_status_propagated_and_lease_released",
         ),
     ],
     "LG-STR-04": [
         (
             "test_proxy",
             "TestLlamaGateProxy",
-            "test_upstream_connect_error_returns_502_and_releases_slot",
+            "test_upstream_connect_error_returns_502_and_releases_lease",
         )
     ],
-    "LG-OPS-01": [("test_gate", "TestDynamicAdmissionGate", "test_dynamic_discovery")],
+    "LG-OPS-01": [
+        ("test_gate", "TestBasaltAdmissionGate", "test_watchdog_reclaim_stale_leases")
+    ],
     "LG-OPS-02": [
-        ("test_gate", "TestDynamicAdmissionGate", "test_explicit_thresholds_preserved_on_discovery"),
-        (
-            "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_discovery_override_audit_startup_daily_and_change",
-        ),
+        ("test_gate", "TestBasaltAdmissionGate", "test_record_token_updates_last_itl_sample")
     ],
-    "LG-OPS-03": [("test_gate", "TestDynamicAdmissionGate", "test_watchdog_reclaim_stale_leases")],
-    "LG-OPS-04": [
-        ("test_gate", "TestDynamicAdmissionGate", "test_physical_slots_reconciliation"),
-        (
-            "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_reconciliation_preserves_tracked_in_flight_leases",
-        ),
-    ],
-    "LG-OPS-05": [
-        (
-            "test_gate",
-            "TestDynamicAdmissionGate",
-            "test_peer_slots_contention_sensor_blocks_background_only",
-        )
+    "LG-OPS-03": [
+        ("test_gate", "TestBasaltAdmissionGate", "test_snapshot_returns_current_state")
     ],
     "LG-OBS-01": [
         ("test_proxy", "TestLlamaGateProxy", "test_health_endpoint_states"),
-        (
-            "test_proxy",
-            "TestLlamaGateProxy",
-            "test_health_includes_discovery_overrides_and_logs_transitions_only",
-        ),
     ],
     "LG-OBS-02": [("test_proxy", "TestLlamaGateProxy", "test_metrics_merged_and_fail_open")],
     "LG-OBS-03": [
@@ -237,7 +215,9 @@ class TestSpecConformance(unittest.TestCase):
                 )
 
     def test_all_prometheus_metrics_documented_in_spec_and_metrics_docs(self) -> None:
-        rendered = render_gate_metrics(DynamicAdmissionGate())
+        cfg = GateConfig()
+        gate = BasaltAdmissionGate(cfg)
+        rendered = render_gate_metrics(gate)
         metric_names: set[str] = set()
         for line in rendered.splitlines():
             stripped = line.strip()

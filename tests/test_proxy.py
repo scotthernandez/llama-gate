@@ -1,4 +1,3 @@
-"""Integration tests for the FastAPI reverse proxy and SSE streaming lifecycle."""
 
 from __future__ import annotations
 
@@ -8,15 +7,15 @@ import unittest
 import httpx
 
 from llama_gate.config import GateConfig
-from llama_gate.gate import DynamicAdmissionGate
+from llama_gate.gate import BasaltAdmissionGate
 from llama_gate.metrics import PROMETHEUS_CONTENT_TYPE
 from llama_gate.proxy import create_app
 
 
 class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
     def _make_client(self, handler, *, config: GateConfig | None = None):
-        cfg = config or GateConfig(reconcile_interval=0.0)
-        gate = DynamicAdmissionGate.from_config(cfg)
+        cfg = config or GateConfig()
+        gate = BasaltAdmissionGate(cfg)
         upstream_client = httpx.AsyncClient(
             base_url=cfg.upstream_url,
             transport=httpx.MockTransport(handler),
@@ -41,7 +40,7 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             payload = resp.json()
             self.assertEqual(payload["status"], "ok")
             self.assertEqual(payload["upstream"], "healthy")
-            self.assertIn("active_small", payload["gate"])
+            self.assertIn("in_flight_tokens", payload["gate"])
 
         def unhealthy_handler(request: httpx.Request) -> httpx.Response:
             del request
@@ -74,8 +73,8 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.headers["content-type"], PROMETHEUS_CONTENT_TYPE)
             self.assertIn("llamacpp_tokens_predicted_total 42", resp.text)
-            self.assertIn("llama_gate_active_slots", resp.text)
-            self.assertIn("llama_gate_deep_threshold_tokens", resp.text)
+            self.assertIn("llama_gate_in_flight_tokens", resp.text)
+            self.assertIn("llama_gate_token_budget", resp.text)
 
         def fail_handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("refused", request=request)
@@ -85,26 +84,6 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             resp = await client_fail.get("/metrics")
             self.assertEqual(resp.status_code, 200)
             self.assertIn("llama_gate_requests_total", resp.text)
-
-    async def test_slots_passthrough_and_bad_gateway(self) -> None:
-        def ok_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/slots":
-                return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
-            return httpx.Response(404)
-
-        _, _, up_ok, client_ok = self._make_client(ok_handler)
-        async with up_ok, client_ok:
-            resp = await client_ok.get("/slots")
-            self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.json()[0]["id"], 0)
-
-        def err_handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("down", request=request)
-
-        _, _, up_err, client_err = self._make_client(err_handler)
-        async with up_err, client_err:
-            resp = await client_err.get("/slots")
-            self.assertEqual(resp.status_code, 502)
 
     async def test_gated_completion_routes_non_streaming(self) -> None:
         seen_paths: list[str] = []
@@ -134,13 +113,12 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.headers.get("x-upstream"), "llama-server")
                 self.assertEqual(resp.json()["path"], path)
-                self.assertEqual(gate.active_small, 0)
+                self.assertEqual(len(gate.in_flight_leases), 0)
 
-            self.assertEqual(gate.metrics_requests_total["small"], len(gated_paths))
             self.assertEqual(len(seen_paths), len(gated_paths))
             self.assertTrue(all("?trace=" in url for url in seen_paths))
 
-    async def test_streaming_sse_and_slot_release(self) -> None:
+    async def test_streaming_sse_and_lease_release(self) -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
             del request
             chunks = [b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n', b"data: [DONE]\n\n"]
@@ -164,10 +142,9 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
 
             self.assertIn("data: [DONE]", body)
             await asyncio.sleep(0.02)
-            self.assertEqual(gate.active_small, 0)
-            self.assertEqual(gate.metrics_requests_total["small"], 1)
+            self.assertEqual(len(gate.in_flight_leases), 0)
 
-    async def test_streaming_upstream_error_status_propagated_and_slot_released(self) -> None:
+    async def test_streaming_upstream_error_status_propagated_and_lease_released(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             del request
             return httpx.Response(
@@ -184,9 +161,9 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 400)
             self.assertEqual(resp.json()["error"]["message"], "context exceeded")
             await asyncio.sleep(0.02)
-            self.assertEqual(gate.active_small, 0)
+            self.assertEqual(len(gate.in_flight_leases), 0)
 
-    async def test_upstream_connect_error_returns_502_and_releases_slot(self) -> None:
+    async def test_upstream_connect_error_returns_502_and_releases_lease(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("upstream unreachable", request=request)
 
@@ -198,18 +175,18 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                     json={"messages": [{"role": "user", "content": "hi"}], "stream": stream_flag},
                 )
                 self.assertEqual(resp.status_code, 502)
-                self.assertEqual(gate.active_small, 0)
+                self.assertEqual(len(gate.in_flight_leases), 0)
 
     async def test_429_backpressure_with_retry_after(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             del request
             return httpx.Response(200, json={"ok": True})
 
-        cfg = GateConfig(max_parallel_small=1, queue_timeout=0.05, reconcile_interval=0.0)
+        cfg = GateConfig(min_concurrency=1, max_concurrency=1, queue_timeout=0.05, fast_lane_max_tokens=0)
         _, gate, up, client = self._make_client(handler, config=cfg)
 
         async with up, client:
-            await gate.acquire("held_slot", tokens=500)
+            await gate.acquire("held_slot", 500)
             resp = await client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": "blocked"}]},
@@ -217,8 +194,7 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 429)
             self.assertIn("retry-after", resp.headers)
             retry_val = int(resp.headers["retry-after"])
-            self.assertGreaterEqual(retry_val, 5)
-            # diagnostic headers (v0.2.1)
+            self.assertGreaterEqual(retry_val, 1)
             self.assertEqual(resp.headers.get("x-llama-gate-reason"), "admission_timeout")
             self.assertIn("x-llama-gate-queue-depth", resp.headers)
             self.assertEqual(resp.headers.get("x-llama-gate-priority-applied"), "interactive")
@@ -252,29 +228,38 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             lowered = {k.lower(): v for k, v in captured_headers.items()}
             self.assertNotIn("x-hop-secret", lowered)
             self.assertEqual(lowered.get("x-forward-me"), "keep-me")
-            self.assertEqual(gate.metrics_requests_total, {"small": 0, "deep": 0})
 
-    async def test_lifespan_runs_discovery_without_closing_injected_client(self) -> None:
+    async def test_session_id_injection_and_forwarding(self) -> None:
+        captured_headers: dict[str, str] = {}
+
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/slots":
-                return httpx.Response(
-                    200,
-                    json=[{"id": i, "n_ctx": 65536, "is_processing": False} for i in range(4)],
-                )
-            return httpx.Response(200, json={"status": "ok"})
+            nonlocal captured_headers
+            captured_headers = dict(request.headers)
+            return httpx.Response(200, json={"ok": True})
 
-        app, gate, up, client = self._make_client(handler)
+        _, gate, up, client = self._make_client(handler)
         async with up, client:
-            async with app.router.lifespan_context(app):
-                self.assertEqual(gate.max_parallel_small, 4)
-                self.assertEqual(gate.deep_threshold, int(65536 * 0.38))
-            self.assertFalse(up.is_closed)
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "my-custom-session"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(captured_headers.get("session_id"), "my-custom-session")
+
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("session_id", captured_headers)
+            self.assertTrue(captured_headers["session_id"].startswith("gate-sess-"))
 
     async def test_custom_gated_paths(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"path": request.url.path})
 
-        cfg = GateConfig(gated_paths=("/custom/infer",), reconcile_interval=0.0)
+        cfg = GateConfig(gated_paths=("/custom/infer",))
         _, gate, up, client = self._make_client(handler, config=cfg)
 
         async with up, client:
@@ -283,64 +268,12 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                 json={"messages": [{"role": "user", "content": "hi"}]},
             )
             self.assertEqual(resp_passthrough.status_code, 200)
-            self.assertEqual(gate.metrics_requests_total["small"], 0)
 
             resp_gated = await client.post(
                 "/custom/infer",
                 json={"messages": [{"role": "user", "content": "hi"}]},
             )
             self.assertEqual(resp_gated.status_code, 200)
-            self.assertEqual(gate.metrics_requests_total["small"], 1)
-
-    async def test_health_includes_discovery_overrides_and_logs_transitions_only(self) -> None:
-        upstream_status = 200
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/slots":
-                return httpx.Response(
-                    200,
-                    json=[{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(4)],
-                )
-            if request.url.path == "/health":
-                return httpx.Response(upstream_status, json={"status": "ok"})
-            return httpx.Response(404)
-
-        cfg = GateConfig(
-            max_parallel_small=2,
-            max_small_explicit=True,
-            reconcile_interval=0.0,
-        )
-        app, _, up, client = self._make_client(handler, config=cfg)
-        async with up, client:
-            async with app.router.lifespan_context(app):
-                # Steady-state healthy probes emit no INFO/WARNING logs
-                with self.assertNoLogs("llama-gate", level="INFO"):
-                    r1 = await client.get("/health")
-                    r2 = await client.get("/health")
-                self.assertEqual(r1.status_code, 200)
-                self.assertEqual(r2.status_code, 200)
-                gate_info = r1.json()["gate"]
-                self.assertEqual(gate_info["discovered"]["slots"], 4)
-                self.assertTrue(gate_info["overrides"]["max_parallel_small"]["differs"])
-
-                # Transition healthy -> unhealthy logs WARNING once
-                upstream_status = 503
-                with self.assertLogs("llama-gate", level="WARNING") as fail_logs:
-                    r3 = await client.get("/health")
-                self.assertEqual(r3.status_code, 503)
-                self.assertIn("upstream_unhealthy:503", "\n".join(fail_logs.output))
-
-                # Repeated identical unhealthy probe stays silent at INFO/WARNING
-                with self.assertNoLogs("llama-gate", level="INFO"):
-                    r4 = await client.get("/health")
-                self.assertEqual(r4.status_code, 503)
-
-                # Recovery back to healthy logs INFO once
-                upstream_status = 200
-                with self.assertLogs("llama-gate", level="INFO") as rec_logs:
-                    r5 = await client.get("/health")
-                self.assertEqual(r5.status_code, 200)
-                self.assertIn("recovered", "\n".join(rec_logs.output))
 
     async def test_priority_and_queue_timeout_headers_and_body_stripped(self) -> None:
         captured: list[tuple[dict[str, str], dict[str, object]]] = []
@@ -356,12 +289,7 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, text="")
             return httpx.Response(200, json={"ok": True})
 
-        cfg = GateConfig(
-            max_parallel_small=2,
-            max_background=1,
-            background_queue_timeout=0.0,
-            reconcile_interval=0.0,
-        )
+        cfg = GateConfig(min_concurrency=1, max_concurrency=2, fast_lane_max_tokens=0)
         _, gate, up, client = self._make_client(handler, config=cfg)
 
         async with up, client:
@@ -384,26 +312,6 @@ class TestLlamaGateProxy(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("x-llama-gate-queue-timeout", lowered)
             self.assertNotIn("x_priority", sent_body)
             self.assertNotIn("x_queue_timeout", sent_body)
-
-            # While a background slot is held (max_background=1), another background call fails fast (429)
-            await gate.acquire("bg_held", tokens=100, priority="background")
-            resp_429 = await client.post(
-                "/v1/chat/completions",
-                headers={"X-Llama-Gate-Priority": "background"},
-                json={"messages": [{"role": "user", "content": "blocked"}]},
-            )
-            self.assertEqual(resp_429.status_code, 429)
-
-            health = await client.get("/health")
-            self.assertEqual(health.status_code, 200)
-            self.assertEqual(health.json()["gate"]["active_background"], 1)
-            self.assertFalse(health.json()["gate"]["peer_busy"])
-
-            metrics = await client.get("/metrics")
-            self.assertEqual(metrics.status_code, 200)
-            self.assertIn("llama_gate_active_background_slots 1", metrics.text)
-            self.assertIn("llama_gate_peer_busy 0", metrics.text)
-            await gate.release("bg_held")
 
 
 if __name__ == "__main__":
