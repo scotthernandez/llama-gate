@@ -720,5 +720,176 @@ class TestSessionPlumbingAnd429Diagnostics(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class TestSessionHeaderSanitization(unittest.IsolatedAsyncioTestCase):
+    """CR/LF dropping + 256-char cap on session_id / x-client-request-id
+    (task t_8b2ca78b, review finding F2 on t_676dddce).
+
+    Control characters (ord < 0x20 or 0x7F) make a client-supplied value
+    fall back to the deterministic gate-sess-* id (session_id) or be dropped
+    entirely (x-client-request-id); oversized values are truncated to 256
+    chars before forwarding and echoing. We do not rely on h11/uvicorn to
+    block these at the transport layer.
+    """
+
+    def _make_client(self, handler, *, config: GateConfig | None = None):
+        cfg = config or GateConfig()
+        gate = BasaltAdmissionGate(cfg)
+        upstream_client = httpx.AsyncClient(
+            base_url=cfg.upstream_url,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(cfg, gate=gate, http_client=upstream_client)
+        proxy_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+        return app, gate, upstream_client, proxy_client
+
+    # -- unit level: _sanitize_header_value --------------------------------
+
+    def test_sanitize_drops_control_characters(self):
+        from llama_gate.proxy import _sanitize_header_value
+
+        for bad in (
+            "abc\r\nX-Evil: 1",  # CRLF injection
+            "line1\nline2",  # bare LF
+            "trailing\r",  # CR
+            "tab\there",  # tab (0x09 < 0x20)
+            "null\x00byte",  # NUL
+            "del\x7fchar",  # DEL (0x7F)
+            "\x1b[31m",  # ESC sequence
+        ):
+            self.assertIsNone(
+                _sanitize_header_value(bad), f"control-char value not dropped: {bad!r}"
+            )
+
+    def test_sanitize_strips_and_caps(self):
+        from llama_gate.proxy import _sanitize_header_value
+
+        self.assertEqual(_sanitize_header_value("  abc  "), "abc")
+        self.assertEqual(_sanitize_header_value("   "), None)
+        self.assertEqual(_sanitize_header_value(""), None)
+        capped = _sanitize_header_value("x" * 100_000)
+        self.assertIsNotNone(capped)
+        self.assertEqual(len(capped), 256)
+        self.assertEqual(capped, "x" * 256)
+        # Exactly at the cap is preserved verbatim.
+        exact = _sanitize_header_value("y" * 256)
+        self.assertIsNotNone(exact)
+        self.assertEqual(len(exact), 256)
+
+    def test_apply_session_headers_unit(self):
+        from starlette.requests import Request
+
+        from llama_gate.proxy import _apply_session_headers
+
+        def make_request(headers: list[tuple[bytes, bytes]]) -> Request:
+            return Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "raw_path": b"/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": headers,
+                    "client": ("10.0.0.1", 5555),
+                    "server": ("testserver", 80),
+                    "scheme": "http",
+                    "http_version": "1.1",
+                    "root_path": "",
+                }
+            )
+
+        # Clean value survives verbatim.
+        fwd = _apply_session_headers(
+            {"session_id": "abc", "x-client-request-id": "req-1"},
+            make_request([]),
+        )
+        self.assertEqual(fwd["session_id"], "abc")
+        self.assertEqual(fwd["x-client-request-id"], "req-1")
+
+        # CRLF session_id -> deterministic fallback; CRLF request id dropped.
+        fwd = _apply_session_headers(
+            {"session_id": "abc\r\nX-Evil: 1", "x-client-request-id": "r\ne"},
+            make_request([]),
+        )
+        self.assertTrue(fwd["session_id"].startswith("gate-sess-"))
+        self.assertNotIn("x-client-request-id", fwd)
+
+        # Oversized values capped at 256.
+        fwd = _apply_session_headers(
+            {"session_id": "s" * 100_000, "x-client-request-id": "r" * 100_000},
+            make_request([]),
+        )
+        self.assertEqual(len(fwd["session_id"]), 256)
+        self.assertEqual(len(fwd["x-client-request-id"]), 256)
+
+    # -- integration level: through the ASGI app ----------------------------
+
+    async def test_crlf_session_id_falls_back_to_gate_session(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"session_id": "abc\r\nX-Evil: injected"},
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            # Poisoned value never reaches upstream; fallback id does.
+            self.assertTrue(seen[0]["session_id"].startswith("gate-sess-"))
+            self.assertNotIn("abc", seen[0]["session_id"])
+            # Echo matches the resolved fallback, not the poisoned value.
+            self.assertEqual(resp.headers["session_id"], seen[0]["session_id"])
+            self.assertNotIn("\r", resp.headers["session_id"])
+            self.assertNotIn("\n", resp.headers["session_id"])
+
+    async def test_crlf_client_request_id_dropped(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"x-client-request-id": "req\r\nX-Evil: 1"},
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("x-client-request-id", seen[0])
+            self.assertNotIn("x-client-request-id", resp.headers)
+
+    async def test_oversized_session_id_capped_end_to_end(self):
+        seen: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return httpx.Response(200, json={"id": "ok"})
+
+        _, _, up, client = self._make_client(handler)
+        async with up, client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "session_id": "s" * 100_000,
+                    "x-client-request-id": "r" * 100_000,
+                },
+                json={"model": "test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(len(seen[0]["session_id"]), 256)
+            self.assertEqual(len(seen[0]["x-client-request-id"]), 256)
+            self.assertEqual(len(resp.headers["session_id"]), 256)
+            self.assertEqual(len(resp.headers["x-client-request-id"]), 256)
+
+
 if __name__ == "__main__":
     unittest.main()

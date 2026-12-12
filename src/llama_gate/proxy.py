@@ -85,12 +85,35 @@ def _fallback_session_id(request: Request) -> str:
     return f"gate-sess-{digest}"
 
 
+_SESSION_HEADER_MAX_LEN = 256
+
+
+def _sanitize_header_value(value: str) -> str | None:
+    """Normalize a client-supplied header value for upstream forwarding.
+
+    Returns ``None`` (treat as absent) when the value contains any control
+    character (``ord(c) < 0x20`` or ``0x7F``) — CR/LF injection attempts are
+    dropped rather than forwarded, so we never rely on h11/uvicorn to block
+    them. Otherwise strips surrounding whitespace and caps the length at
+    :data:`_SESSION_HEADER_MAX_LEN` characters.
+    """
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    return value[:_SESSION_HEADER_MAX_LEN]
+
+
 def _apply_session_headers(forward: dict[str, str], request: Request) -> dict[str, str]:
     """Ensure exactly one canonical ``session_id`` (and at most one
     ``x-client-request-id``) is forwarded upstream.
 
     Collapses any case-variant duplicates, forwards a client-supplied
     ``session_id`` verbatim, otherwise injects the deterministic fallback.
+    Values are sanitized by :func:`_sanitize_header_value`: control-character
+    values are dropped (falling back to the deterministic session id) and all
+    values are capped at 256 characters.
     Never touches gate-managed (``x-llama-gate-*``) headers — those are
     already stripped by :func:`filter_headers`.
     """
@@ -99,12 +122,12 @@ def _apply_session_headers(forward: dict[str, str], request: Request) -> dict[st
     for name in list(forward):
         lowered = name.lower()
         if lowered == "session_id":
-            value = forward.pop(name).strip()
-            if value:
+            value = _sanitize_header_value(forward.pop(name))
+            if value is not None:
                 session_value = value
         elif lowered == "x-client-request-id":
-            value = forward.pop(name).strip()
-            if value and request_id is None:
+            value = _sanitize_header_value(forward.pop(name))
+            if value is not None and request_id is None:
                 request_id = value
     if session_value is None:
         session_value = _fallback_session_id(request)
