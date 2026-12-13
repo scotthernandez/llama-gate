@@ -193,10 +193,18 @@ def _extract_max_tokens(body: dict) -> int:
 
 
 def _dynamic_retry_after(gate: BasaltAdmissionGate, base: float = 1.0) -> int:
-    """Estimate seconds until capacity likely frees up (budget pressure + queue depth)."""
+    """Estimate seconds until capacity likely frees up (budget pressure + queue depth).
+
+    Fix #6: clamp to [retry_after_min, retry_after_max] from config (default
+    floor 5s) so clients tuned to the old backoff behavior aren't hammered
+    with 1s Retry-After values.
+    """
     budget_pressure = gate.in_flight_tokens / max(gate.config.token_budget, 1)
     queue_depth = len(gate.waiting_queue)
-    return max(1, int(base * (1.0 + budget_pressure + queue_depth * 0.5)))
+    raw = int(base * (1.0 + budget_pressure + queue_depth * 0.5))
+    floor = int(gate.config.retry_after_min)
+    cap = int(gate.config.retry_after_max)
+    return max(floor, min(cap, raw))
 
 
 async def _stream_upstream_response(

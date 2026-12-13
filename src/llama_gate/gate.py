@@ -20,6 +20,8 @@ class Lease:
     call_id: str
     estimated_tokens: int
     acquired_at: float
+    is_background: bool = False  # Fix #1: track background lane membership
+    is_fast_lane: bool = False  # Fix #5: track fast-lane membership for concurrency ceiling
     ttft: float | None = None  # Time to first token (seconds)
     last_token_at: float | None = None
     itl_samples: list[float] = field(default_factory=list)  # Inter-token latency samples
@@ -144,6 +146,13 @@ class BasaltAdmissionGate:
         # Queue management
         self.waiting_queue: list[QueueEntry] = []
 
+        # Background lane tracking (fix #1: honor max_background + background_queue_timeout)
+        self._background_in_flight: int = 0
+
+        # Peer-slot probe (fix #2: optional, off by default, fail-open)
+        self._peer_busy: bool = False
+        self._peer_probe_task: asyncio.Task | None = None
+
         # Metrics
         self.metrics_requests_total: int = 0
         self.metrics_timeouts_total: int = 0
@@ -155,26 +164,35 @@ class BasaltAdmissionGate:
         self._running = False
 
     async def start(self) -> None:
-        """Start the watchdog task for lease reclamation."""
+        """Start the watchdog task for lease reclamation and peer probe if configured."""
         if self._running:
             return
         self._running = True
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        if self.config.peer_slots_url:
+            self._peer_probe_task = asyncio.create_task(self._peer_probe_loop())
         logger.info(
-            "BasaltAdmissionGate started: token_budget=%d, concurrency=%d-%d, itl_ceiling=%.3fs",
+            "BasaltAdmissionGate started: token_budget=%d, concurrency=%d-%d, itl_ceiling=%.3fs, peer_probe=%s",
             self.config.token_budget,
             self.config.min_concurrency,
             self.config.max_concurrency,
             self.config.itl_ceiling_s,
+            "enabled" if self.config.peer_slots_url else "disabled",
         )
 
     async def stop(self) -> None:
-        """Stop the watchdog task."""
+        """Stop the watchdog and peer probe tasks."""
         self._running = False
         if self._watchdog_task:
             self._watchdog_task.cancel()
             try:
                 await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+        if self._peer_probe_task:
+            self._peer_probe_task.cancel()
+            try:
+                await self._peer_probe_task
             except asyncio.CancelledError:
                 pass
 
@@ -189,6 +207,43 @@ class BasaltAdmissionGate:
             except Exception as exc:
                 logger.error("Watchdog error: %s", exc)
 
+    async def _peer_probe_loop(self) -> None:
+        """Probe peer /slots endpoint and update _peer_busy flag (fail-open).
+
+        When peer_slots_url is configured, periodically GET {peer_slots_url}/slots
+        and set _peer_busy=True if any slot is_processing. On probe error or
+        non-200, leave _peer_busy unchanged (fail-open: don't block admission).
+        Uses httpx (project dependency); no aiohttp.
+        """
+        import httpx
+
+        url = self.config.peer_slots_url
+        if not url:
+            return
+        slots_url = url.rstrip("/") + "/slots"
+        async with httpx.AsyncClient(timeout=self.config.peer_probe_timeout_s) as client:
+            while self._running:
+                try:
+                    resp = await client.get(slots_url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        slots = data.get("slots", []) if isinstance(data, dict) else []
+                        busy = any(
+                            s.get("is_processing") for s in slots if isinstance(s, dict)
+                        )
+                        self._peer_busy = busy
+                    else:
+                        # Non-200: fail-open, don't change _peer_busy
+                        logger.debug(
+                            "Peer probe %s returned %d", slots_url, resp.status_code
+                        )
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    # Fail-open: log but don't change _peer_busy
+                    logger.debug("Peer probe error for %s: %s", slots_url, exc)
+                await asyncio.sleep(self.config.peer_probe_interval_s)
+
     async def _reclaim_stale_leases(self) -> None:
         """Reclaim leases older than watchdog_ttl."""
         async with self._lock:
@@ -202,6 +257,9 @@ class BasaltAdmissionGate:
                 lease = self.in_flight_leases.pop(call_id)
                 self.session_by_call.pop(call_id, None)
                 self.in_flight_tokens -= lease.estimated_tokens
+                # Fix #1: Decrement background count if this was a background lease
+                if lease.is_background:
+                    self._background_in_flight = max(0, self._background_in_flight - 1)
                 self.metrics_reclaimed_total += 1
                 logger.warning(
                     "Reclaimed stale lease %s (age=%.1fs, tokens=%d)",
@@ -220,12 +278,30 @@ class BasaltAdmissionGate:
         if not self.in_flight_leases:
             return True
 
+        # Fix #2: Peer busy throttle — when peer is busy, halve effective concurrency
+        # (or block background entirely). This prevents contention with peer GPU.
+        effective_concurrency = self.current_concurrency
+        if self._peer_busy:
+            # Halve concurrency when peer is busy (minimum 1)
+            effective_concurrency = max(1, self.current_concurrency // 2)
+            # Background requests are blocked entirely when peer is busy
+            if entry.is_background:
+                return False
+
         # Check concurrency limit
-        if len(self.in_flight_leases) >= self.current_concurrency:
+        if len(self.in_flight_leases) >= effective_concurrency:
             return False
 
         # Check token budget
         if self.in_flight_tokens + entry.estimated_tokens > self.config.token_budget:
+            return False
+
+        # Fix #1: Background lane hard cap (max_background); None = unbounded
+        if (
+            entry.is_background
+            and self.config.max_background is not None
+            and self._background_in_flight >= self.config.max_background
+        ):
             return False
 
         # Background requests: no interactive waiters ahead
@@ -289,24 +365,40 @@ class BasaltAdmissionGate:
             # the token budget and AIMD concurrency machinery entirely.
             # Size estimate = prompt tokens + requested completion budget.
             # Thinking/reasoning requests never take the fast lane.
+            # Fix #5: Fast-lane concurrency ceiling — cap how many fast-lane
+            # requests may be admitted concurrently (default = max_concurrency).
+            fast_lane_limit = self.config.fast_lane_max_concurrency or self.config.max_concurrency
             if (
                 self.config.fast_lane_enabled
                 and not is_thinking
                 and estimated_tokens + max_tokens < self.config.fast_lane_max_tokens
             ):
-                self.metrics_requests_total += 1
-                self.metrics_fast_lane_total += 1
-                self._admit_now(call_id, estimated_tokens, is_background, session_id)
-                return call_id
+                # Check fast-lane concurrency ceiling
+                fast_lane_in_flight = sum(
+                    1 for lease in self.in_flight_leases.values() if lease.is_fast_lane
+                )
+                if fast_lane_in_flight < fast_lane_limit:
+                    self.metrics_requests_total += 1
+                    self.metrics_fast_lane_total += 1
+                    self._admit_now(
+                        call_id, estimated_tokens, is_background, session_id,
+                        is_fast_lane=True,
+                    )
+                    return call_id
+                # Fast-lane ceiling reached: fall through to queue
 
             # Enqueue the request
+            # Fix #1: Background requests use background_queue_timeout if no explicit timeout
+            effective_queue_timeout = queue_timeout
+            if is_background and effective_queue_timeout is None:
+                effective_queue_timeout = self.config.background_queue_timeout
             entry = QueueEntry(
                 call_id=call_id,
                 estimated_tokens=estimated_tokens,
                 enqueued_at=time.monotonic(),
                 is_background=is_background,
                 queue_timeout=(
-                    queue_timeout if queue_timeout is not None else self.config.queue_timeout
+                    effective_queue_timeout if effective_queue_timeout is not None else self.config.queue_timeout
                 ),
                 session_id=session_id,
             )
@@ -365,27 +457,36 @@ class BasaltAdmissionGate:
         estimated_tokens: int,
         is_background: bool,
         session_id: str | None = None,
+        is_fast_lane: bool = False,
     ) -> None:
         """Admit a request immediately (must hold lock)."""
         lease = Lease(
             call_id=call_id,
             estimated_tokens=estimated_tokens,
             acquired_at=time.monotonic(),
+            is_background=is_background,
+            is_fast_lane=is_fast_lane,
         )
         self.in_flight_leases[call_id] = lease
         self.in_flight_tokens += estimated_tokens
         if session_id:
             self.session_by_call[call_id] = session_id
+        # Fix #1: Track background in-flight count for max_background enforcement
+        if is_background:
+            self._background_in_flight += 1
 
         logger.debug(
-            "Admitted %s (session=%s): tokens=%d, in_flight_tokens=%d/%d, concurrency=%d/%d",
+            "Admitted %s (session=%s, background=%s): tokens=%d, in_flight_tokens=%d/%d, concurrency=%d/%d, bg_in_flight=%d/%d",
             call_id,
             session_id or "-",
+            is_background,
             estimated_tokens,
             self.in_flight_tokens,
             self.config.token_budget,
             len(self.in_flight_leases),
             self.current_concurrency,
+            self._background_in_flight,
+            self.config.max_background,
         )
 
     async def _wait_for_admission(self, call_id: str) -> None:
@@ -443,6 +544,10 @@ class BasaltAdmissionGate:
             self.in_flight_tokens -= lease.estimated_tokens
             if ttft is not None:
                 lease.ttft = ttft
+
+            # Fix #1: Decrement background in-flight count if this was a background request
+            if lease.is_background:
+                self._background_in_flight = max(0, self._background_in_flight - 1)
 
             logger.debug(
                 "Released %s: tokens=%d, in_flight_tokens=%d, concurrency=%d/%d",
@@ -520,8 +625,23 @@ class BasaltAdmissionGate:
             )
 
     def snapshot(self) -> dict[str, object]:
-        """Return a snapshot of the gate state for /health and /metrics."""
+        """Return a snapshot of the gate state for /health and /metrics.
+
+        Includes both new Basalt keys AND legacy-compat keys (fix #4):
+        - active_small/active_deep: derived from lane counters (fast-lane vs budget/deep)
+        - active_background: current background in-flight count
+        - peer_busy: peer-slot probe status (fix #2)
+        - deep_threshold/max_parallel_small/discovered/overrides: null with note
+        """
+        # Legacy-compat: derive active_small/active_deep from lane counters
+        # Fast-lane requests -> small; budget-admitted requests -> deep
+        active_small = sum(
+            1 for lease in self.in_flight_leases.values() if lease.is_fast_lane
+        )
+        active_deep = len(self.in_flight_leases) - active_small
+
         return {
+            # New Basalt keys
             "in_flight_tokens": self.in_flight_tokens,
             "token_budget": self.config.token_budget,
             "current_concurrency": self.current_concurrency,
@@ -535,4 +655,14 @@ class BasaltAdmissionGate:
             "metrics_timeouts_total": self.metrics_timeouts_total,
             "metrics_reclaimed_total": self.metrics_reclaimed_total,
             "metrics_fast_lane_total": self.metrics_fast_lane_total,
+            # Fix #4: Legacy-compat keys (additive only, never remove new keys)
+            "active_small": active_small,
+            "active_deep": active_deep,
+            "active_background": self._background_in_flight,
+            "peer_busy": self._peer_busy,
+            # Legacy keys that are no longer meaningful under Basalt (null with note)
+            "deep_threshold": None,  # Removed in v0.3.0: Basalt uses token_budget instead
+            "max_parallel_small": None,  # Removed in v0.3.0: Basalt uses AIMD concurrency
+            "discovered": None,  # Removed in v0.3.0: Basalt has no /slots discovery
+            "overrides": None,  # Removed in v0.3.0: Basalt has no override mechanism
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -294,6 +295,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         http_log_level=config.http_log_level,
         log_health_checks=config.log_health_checks,
     )
+
+    # Basalt admission review fix #1: one consolidated WARNING for deprecated
+    # env vars that are set in the environment but ignored under Basalt.
+    config.log_deprecated_keys_warning(os.environ)
 
     import uvicorn
 

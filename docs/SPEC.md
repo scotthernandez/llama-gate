@@ -47,6 +47,7 @@ This specification defines the configuration contract, normative runtime behavio
 | `itl_ceiling_s` | `LLAMA_GATE_ITL_CEILING_S` | — | `0.035` | Float `> 0` (inter-token latency ceiling in seconds for AIMD growth) |
 | `fast_lane_max_tokens` | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `8000` | Integer `>= 0` (requests whose prompt-token estimate plus requested completion budget is below this bypass budget checks) |
 | `fast_lane_enabled` | `LLAMA_GATE_FAST_LANE_ENABLED` | — | `True` | Boolean; when `False`, no request takes the fast lane (Phase 4 kill switch) |
+| `fast_lane_max_concurrency` | `LLAMA_GATE_FAST_LANE_MAX_CONCURRENCY` | — | `0` | Integer `>= 0`; `0` resolves to `max_concurrency`. Hard ceiling on concurrently-admitted fast-lane requests so bursts cannot overwhelm `llama-server` |
 | `deep_threshold` | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `50000` (or auto) | Integer `> 0` — **deprecated** (`/slots`-derived; unused under Basalt admission) |
 | `deep_threshold_explicit` | — | — | `False` | Boolean; `True` when `LLAMA_GATE_DEEP_THRESHOLD` or `--deep-threshold` is supplied |
 | `deep_threshold_ratio` | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `0.38` | Float in `(0.0, 1.0]` |
@@ -65,6 +66,8 @@ This specification defines the configuration contract, normative runtime behavio
 | `background_reserve_slots` | `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `0` | Integer `>= 0` (interactive small slots kept clear of background admission) |
 | `background_queue_timeout` | `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `None` | `None` (inherit `queue_timeout`) or float `>= 0` (`0.0` fails fast with HTTP `429`) |
 | `peer_slots_url` | `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `None` | `None` or valid `http://`/`https://` peer `/slots` URL (`""`/`"none"`/`"null"` parse as `None`) |
+| `peer_probe_interval_s` | `LLAMA_GATE_PEER_PROBE_INTERVAL_S` | — | `2.0` | Float `> 0` (seconds between peer `/slots` contention probes; probing only runs when `peer_slots_url` is set) |
+| `peer_probe_timeout_s` | `LLAMA_GATE_PEER_PROBE_TIMEOUT_S` | — | `2.0` | Float `> 0` (seconds; per-probe HTTP timeout, fail-open) |
 | `watchdog_ttl` | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `300.0` | Float `> 0` (seconds) |
 | `reconcile_interval` | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `15.0` | Float `>= 0` (`0` disables periodic loop) |
 | `retry_after_min` | `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `5.0` | Float `> 0` |
@@ -127,7 +130,9 @@ This specification defines the configuration contract, normative runtime behavio
 ### 3.5 Observability & Quiet Health Checks
 - **`LG-OBS-01` (`/health` Snapshot & Transition Logging):** `GET /health` probes upstream `/health` (`probe_timeout`), returning `200` (`{"status": "ok", "gate": snapshot, "upstream": "healthy"}` including `discovered` and `overrides`) or `503`. State transitions log `WARNING` (to unhealthy) or `INFO` (recovery to `ok`) once; steady-state probes log at `DEBUG` only.
 - **`LG-OBS-02` (Merged Prometheus `/metrics`):** `GET /metrics` fetches upstream `/metrics` (`probe_timeout`, fail-open) and appends `llama_gate_*` exposition metrics (`text/plain; version=0.0.4; charset=utf-8`):
+  - `llama_gate_active_background_slots` (background-lane requests currently in flight)
   - `llama_gate_active_slots` (compatibility alias of `llama_gate_in_flight_leases`; retained for Grafana/mcp consumers during cutover)
+  - `llama_gate_active_slots_by_mode` (compatibility series with `mode="small"` (fast-lane) and `mode="deep"` (budget-admitted) labels)
   - `llama_gate_current_concurrency`
   - `llama_gate_fast_lane_total`
   - `llama_gate_in_flight_leases`
@@ -136,6 +141,7 @@ This specification defines the configuration contract, normative runtime behavio
   - `llama_gate_last_itl_sample_seconds`
   - `llama_gate_max_concurrency`
   - `llama_gate_min_concurrency`
+  - `llama_gate_peer_busy` (`1` when the optional peer `/slots` probe reports GPU contention; `0` otherwise or when probing is disabled)
   - `llama_gate_queue_timeouts_total`
   - `llama_gate_reclaimed_leases_total`
   - `llama_gate_requests_total`

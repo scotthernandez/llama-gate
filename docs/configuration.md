@@ -29,6 +29,7 @@
 | `LLAMA_GATE_ITL_CEILING_S` | — | `float` | `0.035` | Inter-token latency ceiling (seconds, `> 0`) for AIMD growth. |
 | `LLAMA_GATE_FAST_LANE_MAX_TOKENS` | — | `int` | `8000` | Requests whose prompt-token estimate plus requested completion budget is below this token count bypass budget checks (`>= 0`). |
 | `LLAMA_GATE_FAST_LANE_ENABLED` | — | `bool` | `True` | Master toggle for the fast lane; `False` disables it entirely (Phase 4 kill switch). |
+| `LLAMA_GATE_FAST_LANE_MAX_CONCURRENCY` | — | `int` | `0` | Hard ceiling on simultaneously admitted fast-lane requests (`>= 0`). `0` (default) resolves to `max_concurrency`. Fast-lane requests bypass the token budget, so this ceiling prevents bursts from overwhelming the upstream server. |
 | `LLAMA_GATE_DEEP_THRESHOLD` | `--deep-threshold` | `int` | `50000` | **Deprecated** (`/slots`-derived; unused under Basalt admission, kept loadable for one release). |
 | `LLAMA_GATE_DEEP_THRESHOLD_RATIO` | `--deep-threshold-ratio` | `float` | `0.38` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
 | `LLAMA_GATE_MAX_SMALL` | `--max-small` | `int` | `2` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
@@ -41,10 +42,12 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `LLAMA_GATE_QUEUE_TIMEOUT` | `--queue-timeout` | `float` | `20.0` | Maximum seconds a request waits in queue before receiving `HTTP 429`. |
 | `LLAMA_GATE_QUEUE_POLL_INTERVAL` | — | `float` | `1.0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
-| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `int \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_MAX_BACKGROUND` | `--max-background` | `int \| None` | `None` | Hard cap on simultaneously admitted background-lane requests. `None` (default) = unlimited; set to a positive integer to bound background occupancy. Honored under Basalt admission (restored in v0.3.0). |
 | `LLAMA_GATE_BACKGROUND_RESERVE_SLOTS` | `--background-reserve-slots` | `int` | `0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
-| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `float \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
-| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `str \| None` | `None` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
+| `LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT` | `--background-queue-timeout` | `float \| None` | `None` | Maximum seconds a background request waits in queue before receiving `HTTP 429`. `None` (default) = no timeout. Honored under Basalt admission (restored in v0.3.0). |
+| `LLAMA_GATE_PEER_SLOTS_URL` | `--peer-slots-url` | `str \| None` | `None` | Base URL of a peer llama-server (e.g. `http://10.0.0.5:1235`). When set, the gate probes `GET {url}/slots` on a short interval and throttles admission while the peer is busy. `None` (default) = no probing. Honored under Basalt admission (restored in v0.3.0). |
+| `LLAMA_GATE_PEER_PROBE_INTERVAL_S` | — | `float` | `2.0` | Seconds between peer `/slots` probes (`> 0`). Only active when `LLAMA_GATE_PEER_SLOTS_URL` is set. |
+| `LLAMA_GATE_PEER_PROBE_TIMEOUT_S` | — | `float` | `2.0` | Per-probe HTTP timeout in seconds for the peer `/slots` probe (`> 0`). Probe failures are fail-open (peer-busy flag unchanged). |
 | `LLAMA_GATE_WATCHDOG_TTL` | `--watchdog-ttl` | `float` | `300.0` | Maximum lease age in seconds before the watchdog reclaims it and frees the token budget. |
 | `LLAMA_GATE_RECONCILE_INTERVAL` | `--reconcile-interval` | `float` | `15.0` | **Deprecated** (`/slots`-derived; unused under Basalt admission). |
 | `LLAMA_GATE_RETRY_AFTER_MIN` | `--retry-after-min` | `float` | `5.0` | **Deprecated** (unused under Basalt admission; `Retry-After` is now computed from budget pressure + queue depth — see `docs/architecture.md` §4). |
