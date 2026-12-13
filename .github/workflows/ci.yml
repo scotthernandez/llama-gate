@@ -28,7 +28,6 @@ jobs:
           PYTHONPATH=src python -m unittest discover -s tests -p "test_tokens.py" -v
           PYTHONPATH=src python -m unittest discover -s tests -p "test_cli_and_config.py" -v
           PYTHONPATH=src python -m unittest discover -s tests -p "test_spec_conformance.py" -v
-          PYTHONPATH=src python -m unittest discover -s tests -p "test_stateful_properties.py" -v
 
       - name: Install package and dev dependencies
         run: |

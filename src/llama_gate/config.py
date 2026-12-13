@@ -21,6 +21,30 @@ RESERVED_PATHS: frozenset[str] = frozenset({"/health", "/metrics", "/slots"})
 _TRUE_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_BOOL_VALUES = frozenset({"0", "false", "no", "off"})
 
+# Fields derived from llama-server ``/slots`` topology discovery. Basalt exposes no
+# ``/slots`` endpoint, so these settings are DEPRECATED and unused under the new
+# proxy-side admission model; they are kept loadable for one release and will be
+# removed outright in the /slots-removal task (see basalt-qwen4-nvfp4-migration.md,
+# Phase 3). Do not add new consumers.
+#
+# NOTE (v0.3.1): max_background, background_queue_timeout, and peer_slots_url are
+# no longer in this set — they are honored again per the Basalt admission review.
+DEPRECATED_SLOT_DERIVED_FIELDS: frozenset[str] = frozenset(
+    {
+        "deep_threshold",
+        "deep_threshold_explicit",
+        "deep_threshold_ratio",
+        "max_parallel_small",
+        "max_small_explicit",
+        "default_n_ctx",
+        "reconcile_interval",
+        "queue_poll_interval",
+        "discovery_timeout",
+        "override_log_interval",
+        "background_reserve_slots",
+    }
+)
+
 
 def _parse_int(environ: Mapping[str, str], key: str, default: int) -> tuple[int, bool]:
     if key not in environ:
@@ -105,6 +129,32 @@ class GateConfig:
     upstream_url: str = "http://127.0.0.1:1235"
     host: str = "127.0.0.1"
     port: int = 1233
+    # --- Basalt proxy-side admission keys (v0.3.0+) ---
+    token_budget: int = 160_000
+    min_concurrency: int = 1
+    max_concurrency: int = 4
+    itl_ceiling_s: float = 0.035
+    fast_lane_max_tokens: int = 8_000
+    fast_lane_enabled: bool = True
+    # --- Fast-lane concurrency ceiling (Basalt review fix #5) ---
+    # Caps how many fast-lane requests may be admitted concurrently. 0 = use max_concurrency.
+    fast_lane_max_concurrency: int = 0
+
+    # --- Background lane (honored again in v0.3.1 per Basalt admission review) ---
+    # Hard cap on concurrently-admitted background requests; None = unbounded.
+    # Background requests without an explicit per-request timeout use
+    # background_queue_timeout; None = inherit queue_timeout.
+    max_background: int | None = None
+    background_queue_timeout: float | None = None
+
+    # --- Peer-slot probe (optional; off by default) ---
+    # When peer_slots_url is set, the gate probes GET {peer_slots_url}/slots on
+    # a short interval and throttles admission while the peer is busy.
+    # Fail-open: probe errors never block admission.
+    peer_slots_url: str | None = None
+    peer_probe_interval_s: float = 2.0
+    peer_probe_timeout_s: float = 2.0
+    # --- DEPRECATED /slots-derived settings (kept loadable; removal pending) ---
     deep_threshold: int = 50_000
     deep_threshold_explicit: bool = False
     deep_threshold_ratio: float = 0.38
@@ -133,10 +183,7 @@ class GateConfig:
     override_log_interval: float = 86_400.0
     http_log_level: str = "WARNING"
     log_health_checks: bool = False
-    max_background: int | None = None
     background_reserve_slots: int = 0
-    background_queue_timeout: float | None = None
-    peer_slots_url: str | None = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -156,6 +203,29 @@ class GateConfig:
 
         if not (1 <= self.port <= 65535):
             raise ValueError(f"port must be between 1 and 65535, got {self.port}")
+
+        if self.token_budget <= 0:
+            raise ValueError(f"token_budget must be > 0, got {self.token_budget}")
+
+        if self.min_concurrency < 1:
+            raise ValueError(f"min_concurrency must be >= 1, got {self.min_concurrency}")
+
+        if self.max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be >= 1, got {self.max_concurrency}")
+
+        if self.min_concurrency > self.max_concurrency:
+            raise ValueError(
+                f"min_concurrency ({self.min_concurrency}) must be <= "
+                f"max_concurrency ({self.max_concurrency})"
+            )
+
+        if self.itl_ceiling_s <= 0:
+            raise ValueError(f"itl_ceiling_s must be > 0, got {self.itl_ceiling_s}")
+
+        if self.fast_lane_max_tokens < 0:
+            raise ValueError(
+                f"fast_lane_max_tokens must be >= 0, got {self.fast_lane_max_tokens}"
+            )
 
         if self.deep_threshold <= 0:
             raise ValueError(f"deep_threshold must be > 0, got {self.deep_threshold}")
@@ -259,6 +329,22 @@ class GateConfig:
                 f"background_queue_timeout must be >= 0 or None, got {self.background_queue_timeout}"
             )
 
+        if self.fast_lane_max_concurrency < 0:
+            raise ValueError(
+                f"fast_lane_max_concurrency must be >= 0 (0 = use max_concurrency), "
+                f"got {self.fast_lane_max_concurrency}"
+            )
+
+        if self.peer_probe_interval_s <= 0:
+            raise ValueError(
+                f"peer_probe_interval_s must be > 0, got {self.peer_probe_interval_s}"
+            )
+
+        if self.peer_probe_timeout_s <= 0:
+            raise ValueError(
+                f"peer_probe_timeout_s must be > 0, got {self.peer_probe_timeout_s}"
+            )
+
         if self.peer_slots_url is not None:
             cleaned_peer = self.peer_slots_url.strip()
             if cleaned_peer.lower() in {"", "none", "null"}:
@@ -285,6 +371,63 @@ class GateConfig:
             )
         self.http_log_level = normalized_http_level
 
+    def deprecated_keys_explicitly_set(self, environ: Mapping[str, str]) -> dict[str, str]:
+        """Return mapping of deprecated env var names -> values that were explicitly set.
+
+        Used to emit a single consolidated startup WARNING listing ignored keys
+        and their Basalt replacement keys. Only checks keys in
+        DEPRECATED_SLOT_DERIVED_FIELDS that are present in the environment.
+        """
+        result: dict[str, str] = {}
+        # Map deprecated field names to their env var names
+        field_to_env = {
+            "deep_threshold": "LLAMA_GATE_DEEP_THRESHOLD",
+            "deep_threshold_ratio": "LLAMA_GATE_DEEP_THRESHOLD_RATIO",
+            "max_parallel_small": "LLAMA_GATE_MAX_SMALL",
+            "default_n_ctx": "LLAMA_GATE_DEFAULT_N_CTX",
+            "reconcile_interval": "LLAMA_GATE_RECONCILE_INTERVAL",
+            "queue_poll_interval": "LLAMA_GATE_QUEUE_POLL_INTERVAL",
+            "discovery_timeout": "LLAMA_GATE_DISCOVERY_TIMEOUT",
+            "override_log_interval": "LLAMA_GATE_OVERRIDE_LOG_INTERVAL",
+            "background_reserve_slots": "LLAMA_GATE_BACKGROUND_RESERVE_SLOTS",
+        }
+        for field in DEPRECATED_SLOT_DERIVED_FIELDS:
+            if field in field_to_env:
+                env_key = field_to_env[field]
+                if env_key in environ:
+                    result[env_key] = environ[env_key]
+        return result
+
+    def log_deprecated_keys_warning(self, environ: Mapping[str, str]) -> None:
+        """Emit ONE consolidated startup WARNING for deprecated env vars that are set.
+
+        Lists each ignored key and its Basalt replacement key (or "removed" when
+        there is no replacement). No-op when no deprecated keys are present.
+        """
+        import logging
+
+        ignored = self.deprecated_keys_explicitly_set(environ)
+        if not ignored:
+            return
+        replacements = {
+            "LLAMA_GATE_DEEP_THRESHOLD": "LLAMA_GATE_TOKEN_BUDGET",
+            "LLAMA_GATE_DEEP_THRESHOLD_RATIO": "LLAMA_GATE_TOKEN_BUDGET",
+            "LLAMA_GATE_MAX_SMALL": "LLAMA_GATE_MAX_CONCURRENCY",
+            "LLAMA_GATE_DEFAULT_N_CTX": "LLAMA_GATE_TOKEN_BUDGET",
+            "LLAMA_GATE_RECONCILE_INTERVAL": "removed (no /slots reconciliation under Basalt)",
+            "LLAMA_GATE_QUEUE_POLL_INTERVAL": "removed (event-driven admission queue)",
+            "LLAMA_GATE_DISCOVERY_TIMEOUT": "removed (no /slots discovery)",
+            "LLAMA_GATE_OVERRIDE_LOG_INTERVAL": "removed (override auditing removed)",
+            "LLAMA_GATE_BACKGROUND_RESERVE_SLOTS": "LLAMA_GATE_MAX_BACKGROUND",
+        }
+        parts = [
+            f"{key}={ignored[key]} -> {replacements.get(key, 'removed')}"
+            for key in sorted(ignored)
+        ]
+        logging.getLogger("llama-gate").warning(
+            "Deprecated env vars ignored under Basalt admission: %s", "; ".join(parts)
+        )
+
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> GateConfig:
         """Build a validated GateConfig from environment variables."""
@@ -293,6 +436,39 @@ class GateConfig:
         upstream_url = env.get("LLAMA_GATE_UPSTREAM_URL", cls.upstream_url)
         host = env.get("LLAMA_GATE_HOST", cls.host)
         port, _ = _parse_int(env, "LLAMA_GATE_PORT", cls.port)
+        token_budget, _ = _parse_int(env, "LLAMA_GATE_TOKEN_BUDGET", cls.token_budget)
+        min_concurrency, _ = _parse_int(env, "LLAMA_GATE_MIN_CONCURRENCY", cls.min_concurrency)
+        max_concurrency, _ = _parse_int(env, "LLAMA_GATE_MAX_CONCURRENCY", cls.max_concurrency)
+        itl_ceiling_s, _ = _parse_float(env, "LLAMA_GATE_ITL_CEILING_S", cls.itl_ceiling_s)
+        fast_lane_max_tokens, _ = _parse_int(
+            env, "LLAMA_GATE_FAST_LANE_MAX_TOKENS", cls.fast_lane_max_tokens
+        )
+        fast_lane_enabled = _parse_bool(
+            env, "LLAMA_GATE_FAST_LANE_ENABLED", cls.fast_lane_enabled
+        )
+        fast_lane_max_concurrency, _ = _parse_int(
+            env, "LLAMA_GATE_FAST_LANE_MAX_CONCURRENCY", cls.fast_lane_max_concurrency
+        )
+        max_background = (
+            parse_optional_int(env["LLAMA_GATE_MAX_BACKGROUND"], key="LLAMA_GATE_MAX_BACKGROUND")
+            if "LLAMA_GATE_MAX_BACKGROUND" in env
+            else cls.max_background
+        )
+        background_queue_timeout = (
+            parse_optional_nonneg_float(
+                env["LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT"],
+                key="LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT",
+            )
+            if "LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT" in env
+            else cls.background_queue_timeout
+        )
+        peer_slots_url = env.get("LLAMA_GATE_PEER_SLOTS_URL", cls.peer_slots_url)
+        peer_probe_interval_s, _ = _parse_float(
+            env, "LLAMA_GATE_PEER_PROBE_INTERVAL_S", cls.peer_probe_interval_s
+        )
+        peer_probe_timeout_s, _ = _parse_float(
+            env, "LLAMA_GATE_PEER_PROBE_TIMEOUT_S", cls.peer_probe_timeout_s
+        )
         deep_threshold, deep_explicit = _parse_int(
             env, "LLAMA_GATE_DEEP_THRESHOLD", cls.deep_threshold
         )
@@ -347,28 +523,26 @@ class GateConfig:
         override_log_interval, _ = _parse_float(
             env, "LLAMA_GATE_OVERRIDE_LOG_INTERVAL", cls.override_log_interval
         )
-        max_background = (
-            parse_optional_int(env["LLAMA_GATE_MAX_BACKGROUND"], key="LLAMA_GATE_MAX_BACKGROUND")
-            if "LLAMA_GATE_MAX_BACKGROUND" in env
-            else cls.max_background
-        )
         background_reserve_slots, _ = _parse_int(
             env, "LLAMA_GATE_BACKGROUND_RESERVE_SLOTS", cls.background_reserve_slots
         )
-        background_queue_timeout = (
-            parse_optional_nonneg_float(
-                env["LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT"],
-                key="LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT",
-            )
-            if "LLAMA_GATE_BACKGROUND_QUEUE_TIMEOUT" in env
-            else cls.background_queue_timeout
-        )
-        peer_slots_url = env.get("LLAMA_GATE_PEER_SLOTS_URL", cls.peer_slots_url)
 
         return cls(
             upstream_url=upstream_url,
             host=host,
             port=port,
+            token_budget=token_budget,
+            min_concurrency=min_concurrency,
+            max_concurrency=max_concurrency,
+            itl_ceiling_s=itl_ceiling_s,
+            fast_lane_max_tokens=fast_lane_max_tokens,
+            fast_lane_enabled=fast_lane_enabled,
+            fast_lane_max_concurrency=fast_lane_max_concurrency,
+            max_background=max_background,
+            background_queue_timeout=background_queue_timeout,
+            peer_slots_url=peer_slots_url,
+            peer_probe_interval_s=peer_probe_interval_s,
+            peer_probe_timeout_s=peer_probe_timeout_s,
             deep_threshold=deep_threshold,
             deep_threshold_explicit=deep_explicit,
             deep_threshold_ratio=deep_threshold_ratio,
@@ -397,8 +571,5 @@ class GateConfig:
             default_n_ctx=default_n_ctx,
             queue_poll_interval=queue_poll_interval,
             override_log_interval=override_log_interval,
-            max_background=max_background,
             background_reserve_slots=background_reserve_slots,
-            background_queue_timeout=background_queue_timeout,
-            peer_slots_url=peer_slots_url,
         )

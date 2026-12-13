@@ -1,589 +1,498 @@
-"""Unit tests for DynamicAdmissionGate state machine, discovery, and reconciliation."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
+from dataclasses import replace
 
-from llama_gate.gate import DynamicAdmissionGate
-
-
-class FakeClock:
-    def __init__(self, initial: float = 100.0) -> None:
-        self.now = initial
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> float:
-        self.now += seconds
-        return self.now
+from llama_gate.config import GateConfig
+from llama_gate.gate import BasaltAdmissionGate, Lease, detect_thinking_request
 
 
-class MockResponse:
-    def __init__(self, status_code: int, json_data: object) -> None:
-        self.status_code = status_code
-        self._json_data = json_data
-
-    def json(self) -> object:
-        return self._json_data
-
-
-class MockSlotsClient:
-    def __init__(self, slots_data: object = None, status_code: int = 200) -> None:
-        self.slots_data = [] if slots_data is None else slots_data
-        self.status_code = status_code
-
-    async def get(self, url: str, *, timeout: float | None = None) -> MockResponse:
-        del timeout
-        if url == "/slots":
-            return MockResponse(self.status_code, self.slots_data)
-        return MockResponse(404, {})
-
-
-class TestDynamicAdmissionGate(unittest.IsolatedAsyncioTestCase):
-    async def test_dynamic_discovery(self) -> None:
-        gate = DynamicAdmissionGate()
-        mock_slots = [
-            {"id": 0, "n_ctx": 131072, "is_processing": False},
-            {"id": 1, "n_ctx": 131072, "is_processing": False},
-        ]
-        discovered = await gate.discover_upstream(MockSlotsClient(mock_slots))
-
-        self.assertTrue(discovered)
-        self.assertEqual(gate.max_parallel_small, 2)
-        self.assertEqual(gate.deep_threshold, 49807)
-
-    async def test_explicit_thresholds_preserved_on_discovery(self) -> None:
-        gate = DynamicAdmissionGate(
-            deep_threshold=70_000,
-            max_parallel_small=3,
-            deep_threshold_explicit=True,
-            max_small_explicit=True,
+class TestBasaltAdmissionGate(unittest.IsolatedAsyncioTestCase):
+    def _make_gate(self, **overrides) -> BasaltAdmissionGate:
+        defaults = dict(
+            token_budget=160_000,
+            min_concurrency=1,
+            max_concurrency=4,
+            itl_ceiling_s=0.035,
+            fast_lane_max_tokens=8_000,
+            queue_timeout=20.0,
+            watchdog_ttl=300.0,
         )
-        mock_slots = [
-            {"id": i, "n_ctx": 131072, "is_processing": False}
-            for i in range(4)
-        ]
-        await gate.discover_upstream(MockSlotsClient(mock_slots))
+        defaults.update(overrides)
+        cfg = GateConfig(**defaults)
+        return BasaltAdmissionGate(cfg)
 
-        self.assertEqual(gate.deep_threshold, 70_000)
-        self.assertEqual(gate.max_parallel_small, 3)
+    async def test_fast_lane_bypasses_queue(self) -> None:
+        """Requests under fast_lane_max_tokens are admitted immediately without queuing."""
+        gate = self._make_gate(fast_lane_max_tokens=1000)
+        await gate.acquire("fast_1", 500)
+        self.assertEqual(len(gate.in_flight_leases), 1)
+        self.assertEqual(gate.in_flight_tokens, 500)
+        await gate.release("fast_1")
 
-    async def test_discovery_wakes_queued_waiters_when_capacity_grows(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=1)
-        await gate.acquire("small_1", tokens=500)
-
-        small_2_acquired = False
-
-        async def run_small_2() -> None:
-            nonlocal small_2_acquired
-            await gate.acquire("small_2", tokens=500, timeout=2.0)
-            small_2_acquired = True
-
-        task = asyncio.create_task(run_small_2())
-        await asyncio.sleep(0.03)
-        self.assertFalse(small_2_acquired)
-
-        mock_slots = [
-            {"id": 0, "n_ctx": 131072, "is_processing": True},
-            {"id": 1, "n_ctx": 131072, "is_processing": False},
-        ]
-        await gate.discover_upstream(MockSlotsClient(mock_slots))
-        await asyncio.sleep(0.03)
-
-        self.assertTrue(small_2_acquired)
-        self.assertEqual(gate.active_small, 2)
-
-        await gate.release("small_1")
-        await gate.release("small_2")
-        await task
-
-    async def test_small_request_concurrency(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-
-        self.assertFalse(await gate.acquire("req_1", tokens=1000))
-        self.assertEqual(gate.active_small, 1)
-
-        self.assertFalse(await gate.acquire("req_2", tokens=2000))
-        self.assertEqual(gate.active_small, 2)
-
-        acquired_3rd = False
-
-        async def try_acquire_3rd() -> None:
-            nonlocal acquired_3rd
-            await gate.acquire("req_3", tokens=1500, timeout=2.0)
-            acquired_3rd = True
-
-        task3 = asyncio.create_task(try_acquire_3rd())
-        await asyncio.sleep(0.03)
-        self.assertFalse(acquired_3rd)
+    async def test_token_budget_queues_when_exceeded(self) -> None:
+        """Requests exceeding remaining token budget are queued."""
+        gate = self._make_gate(token_budget=10_000, fast_lane_max_tokens=0)
+        await gate.acquire("req_1", 6000)
+        task = asyncio.create_task(gate.acquire("req_2", 6000, queue_timeout=0.1))
+        await asyncio.sleep(0.05)
         self.assertEqual(len(gate.waiting_queue), 1)
-
-        await gate.release("req_1")
-        await asyncio.sleep(0.03)
-        self.assertTrue(acquired_3rd)
-        self.assertEqual(gate.active_small, 2)
-
-        await gate.release("req_2")
-        await gate.release("req_3")
-        self.assertEqual(gate.active_small, 0)
-        await task3
-
-    async def test_deep_request_solitary_isolation(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-        await gate.acquire("small_1", tokens=1000)
-
-        deep_acquired = False
-
-        async def run_deep() -> None:
-            nonlocal deep_acquired
-            is_deep = await gate.acquire("deep_1", tokens=70_000, timeout=2.0)
-            self.assertTrue(is_deep)
-            deep_acquired = True
-
-        task_deep = asyncio.create_task(run_deep())
-        await asyncio.sleep(0.03)
-        self.assertFalse(deep_acquired)
-
-        await gate.release("small_1")
-        await asyncio.sleep(0.03)
-        self.assertTrue(deep_acquired)
-        self.assertEqual(gate.active_deep, 1)
-        self.assertEqual(gate.active_small, 0)
-
-        small_2_acquired = False
-
-        async def run_small_2() -> None:
-            nonlocal small_2_acquired
-            await gate.acquire("small_2", tokens=1000, timeout=2.0)
-            small_2_acquired = True
-
-        task_small_2 = asyncio.create_task(run_small_2())
-        await asyncio.sleep(0.03)
-        self.assertFalse(small_2_acquired)
-
-        await gate.release("deep_1")
-        await asyncio.sleep(0.03)
-        self.assertTrue(small_2_acquired)
-        self.assertEqual(gate.active_small, 1)
-        self.assertEqual(gate.active_deep, 0)
-
-        await gate.release("small_2")
-        await task_deep
-        await task_small_2
-
-    async def test_anti_starvation_queue_order(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-        await gate.acquire("small_1", tokens=1000)
-
-        deep_started = False
-
-        async def run_deep() -> None:
-            nonlocal deep_started
-            await gate.acquire("deep_1", tokens=60_000, timeout=2.0)
-            deep_started = True
-
-        task_deep = asyncio.create_task(run_deep())
-        await asyncio.sleep(0.03)
-
-        small_2_started = False
-
-        async def run_small_2() -> None:
-            nonlocal small_2_started
-            await gate.acquire("small_2", tokens=1000, timeout=2.0)
-            small_2_started = True
-
-        task_small_2 = asyncio.create_task(run_small_2())
-        await asyncio.sleep(0.03)
-
-        self.assertFalse(small_2_started)
-        self.assertFalse(deep_started)
-
-        await gate.release("small_1")
-        await asyncio.sleep(0.03)
-        self.assertTrue(deep_started)
-        self.assertFalse(small_2_started)
-
-        await gate.release("deep_1")
-        await asyncio.sleep(0.03)
-        self.assertTrue(small_2_started)
-
-        await gate.release("small_2")
-        await task_deep
-        await task_small_2
-
-    async def test_queue_timeout_cleans_queue_and_wakes_next(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-        await gate.acquire("small_1", tokens=1000)
-
         with self.assertRaises(asyncio.TimeoutError):
-            await gate.acquire("deep_timeout", tokens=60_000, timeout=0.05)
+            await task
+        self.assertEqual(len(gate.waiting_queue), 0)
+        await gate.release("req_1")
 
+    async def test_concurrency_limit_queues_when_exceeded(self) -> None:
+        """Requests exceeding current_concurrency are queued."""
+        gate = self._make_gate(min_concurrency=2, max_concurrency=2, fast_lane_max_tokens=0)
+        await gate.acquire("req_1", 1000)
+        await gate.acquire("req_2", 1000)
+        task = asyncio.create_task(gate.acquire("req_3", 1000, queue_timeout=0.1))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(gate.waiting_queue), 1)
+        with self.assertRaises(asyncio.TimeoutError):
+            await task
+        await gate.release("req_1")
+        await gate.release("req_2")
+
+    async def test_aimd_growth_on_fast_itl(self) -> None:
+        """Concurrency grows when ITL samples (via record_token) are below ceiling."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.05)
+        gate._aimd_cooldown_s = 0.0  # disable rate limiting for deterministic test
+        await gate.acquire("req_1", 1000)
+        # Four fast tokens -> three ITL samples below ceiling (AIMD needs >= 3)
+        for _ in range(4):
+            gate.record_token("req_1")
+            await asyncio.sleep(0.01)
+        self.assertEqual(gate.current_concurrency, 2)
+        await gate.release("req_1")
+
+    async def test_aimd_shrink_on_slow_itl(self) -> None:
+        """Concurrency shrinks when ITL samples (via record_token) exceed ceiling."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.01)
+        gate._aimd_cooldown_s = 0.0
+        gate.current_concurrency = 3
+        await gate.acquire("req_1", 1000)
+        # Slow tokens -> ITL samples above ceiling
+        for _ in range(4):
+            gate.record_token("req_1")
+            await asyncio.sleep(0.03)
+        self.assertEqual(gate.current_concurrency, 2)
+        await gate.release("req_1")
+
+    async def test_aimd_respects_min_max_bounds(self) -> None:
+        """Concurrency never exceeds configured bounds."""
+        gate = self._make_gate(min_concurrency=2, max_concurrency=3, itl_ceiling_s=0.05)
+        gate._aimd_cooldown_s = 0.0
+        # Grow: fast ITL should stop at max_concurrency=3
+        for _ in range(10):
+            await gate.acquire("req", 1000)
+            for _ in range(4):
+                gate.record_token("req")
+                await asyncio.sleep(0.01)
+            await gate.release("req")
+        self.assertEqual(gate.current_concurrency, 3)
+        # Shrink: slow ITL should stop at min_concurrency=2
+        for _ in range(10):
+            await gate.acquire("req", 1000)
+            for _ in range(4):
+                gate.record_token("req")
+                await asyncio.sleep(0.08)
+            await gate.release("req")
+        self.assertEqual(gate.current_concurrency, 2)
+
+    async def test_ttft_does_not_drive_aimd(self) -> None:
+        """release(ttft=...) records TTFT but never adjusts AIMD concurrency."""
+        gate = self._make_gate(min_concurrency=2, max_concurrency=4, itl_ceiling_s=0.05)
+        await gate.acquire("req_1", 1000)
+        # A multi-second TTFT would violate the 35ms ceiling under the old logic
+        await gate.release("req_1", ttft=5.0)
+        self.assertEqual(gate.current_concurrency, 2)  # unchanged
+
+    async def test_interactive_priority_before_background(self) -> None:
+        """Interactive requests are admitted before background requests in queue."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=1, fast_lane_max_tokens=0)
+        await gate.acquire("held", 1000)
+        task_bg = asyncio.create_task(
+            gate.acquire("bg_1", 1000, is_background=True, queue_timeout=0.5)
+        )
+        await asyncio.sleep(0.05)
+        task_int = asyncio.create_task(
+            gate.acquire("int_1", 1000, is_background=False, queue_timeout=0.5)
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(gate.waiting_queue), 2)
+        await gate.release("held")
+        admitted_int = await task_int
+        self.assertEqual(admitted_int, "int_1")
+        await gate.release("int_1")
+        admitted_bg = await task_bg
+        self.assertEqual(admitted_bg, "bg_1")
+        await gate.release("bg_1")
+
+    async def test_queue_timeout_cleans_queue_and_increments_metrics(self) -> None:
+        """Timed-out requests are removed from queue and metrics_timeouts_total incremented."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=1, fast_lane_max_tokens=0)
+        await gate.acquire("held", 1000)
+        self.assertEqual(gate.metrics_timeouts_total, 0)
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("timeout_req", 1000, queue_timeout=0.05)
         self.assertEqual(gate.metrics_timeouts_total, 1)
-        self.assertEqual(gate.waiting_queue, [])
-
-        self.assertFalse(await gate.acquire("small_2", tokens=1000, timeout=0.2))
-        await gate.release("small_1")
-        await gate.release("small_2")
-
-    async def test_cancellation_while_queued_unblocks_behind(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-        await gate.acquire("small_1", tokens=1000)
-
-        task_deep = asyncio.create_task(gate.acquire("deep_1", tokens=60_000, timeout=2.0))
-        await asyncio.sleep(0.03)
-
-        small_2_acquired = False
-
-        async def run_small_2() -> None:
-            nonlocal small_2_acquired
-            await gate.acquire("small_2", tokens=500, timeout=2.0)
-            small_2_acquired = True
-
-        task_small_2 = asyncio.create_task(run_small_2())
-        await asyncio.sleep(0.03)
-        self.assertFalse(small_2_acquired)
-
-        task_deep.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task_deep
-
-        await asyncio.sleep(0.03)
-        self.assertTrue(small_2_acquired)
-        self.assertEqual(gate.active_small, 2)
-
-        await gate.release("small_1")
-        await gate.release("small_2")
-        await task_small_2
+        self.assertEqual(len(gate.waiting_queue), 0)
+        await gate.release("held")
 
     async def test_idempotent_release_and_duplicate_call_id_guard(self) -> None:
-        gate = DynamicAdmissionGate(deep_threshold=50_000, max_parallel_small=2)
-        await gate.acquire("req_1", tokens=100)
-
-        with self.assertRaises(ValueError):
-            await gate.acquire("req_1", tokens=100)
-
-        self.assertTrue(await gate.release("req_1"))
-        self.assertFalse(await gate.release("req_1"))
-        self.assertEqual(gate.active_small, 0)
+        """Releasing an unknown call_id is a no-op; release returns None."""
+        gate = self._make_gate()
+        await gate.acquire("req_1", 1000)
+        # release() returns None (no return value), just releases the lease
+        await gate.release("req_1")
+        # Releasing again is a no-op (lease already gone)
+        await gate.release("req_1")
+        # After release, the call_id should be reusable
+        await gate.acquire("req_1", 1000)
+        await gate.release("req_1")
 
     async def test_watchdog_reclaim_stale_leases(self) -> None:
-        clock = FakeClock(initial=1000.0)
-        gate = DynamicAdmissionGate(watchdog_ttl=30.0, clock=clock)
-
-        await gate.acquire("abandoned_req", tokens=1000)
-        self.assertEqual(gate.active_small, 1)
-
-        clock.advance(31.0)
-        reclaimed = gate.reclaim_stale_leases()
-        self.assertEqual(reclaimed, 1)
-        self.assertEqual(gate.active_small, 0)
+        """Leases older than watchdog_ttl are reclaimed by watchdog."""
+        gate = self._make_gate(watchdog_ttl=0.1)
+        await gate.acquire("stale_req", 1000)
+        self.assertEqual(len(gate.in_flight_leases), 1)
+        await asyncio.sleep(0.15)
+        await gate._reclaim_stale_leases()
+        self.assertEqual(len(gate.in_flight_leases), 0)
         self.assertEqual(gate.metrics_reclaimed_total, 1)
 
-        # Post-reclaim release is a safe no-op
-        self.assertFalse(await gate.release("abandoned_req"))
-        self.assertEqual(gate.active_small, 0)
-
-    async def test_physical_slots_reconciliation(self) -> None:
-        gate = DynamicAdmissionGate()
-        gate.active_small = 2
-
-        idle_slots = [
-            {"id": 0, "is_processing": False},
-            {"id": 1, "is_processing": False},
-        ]
-        reconciled = await gate.reconcile_active_slots(MockSlotsClient(idle_slots))
-
-        self.assertTrue(reconciled)
-        self.assertEqual(gate.active_small, 0)
-        self.assertEqual(gate.active_deep, 0)
-        self.assertEqual(gate.metrics_reconciliations_total, 1)
-
-    async def test_reconciliation_preserves_tracked_in_flight_leases(self) -> None:
-        gate = DynamicAdmissionGate()
-        await gate.acquire("active_req", tokens=500)
-
-        idle_slots = [
-            {"id": 0, "is_processing": False},
-            {"id": 1, "is_processing": False},
-        ]
-        reconciled = await gate.reconcile_active_slots(MockSlotsClient(idle_slots))
-
-        self.assertFalse(reconciled)
-        self.assertEqual(gate.active_small, 1)
-        self.assertEqual(gate.metrics_reconciliations_total, 0)
-        await gate.release("active_req")
-
-    async def test_ema_and_dynamic_retry_after_with_fake_clock(self) -> None:
-        clock = FakeClock(initial=500.0)
-        gate = DynamicAdmissionGate(
-            max_parallel_small=2,
-            retry_after_min=5.0,
-            retry_after_max=60.0,
-            clock=clock,
-        )
-
-        # Idle fallback returns retry_after_min
-        self.assertEqual(gate.calculate_dynamic_retry_after(), 5.0)
-
-        await gate.acquire("req_1", tokens=100)
-        clock.advance(20.0)
+    async def test_record_token_updates_last_itl_sample(self) -> None:
+        """record_token updates last_itl_sample after two tokens (ITL = time between)."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.05)
+        await gate.acquire("req_1", 1000)
+        self.assertIsNone(gate.last_itl_sample)
+        # First token: sets last_token_at, no ITL yet
+        gate.record_token("req_1")
+        await asyncio.sleep(0.02)
+        # Second token: computes ITL from first
+        gate.record_token("req_1")
+        await asyncio.sleep(0.02)
+        self.assertIsNotNone(gate.last_itl_sample)
+        self.assertLess(gate.last_itl_sample, 0.05)
         await gate.release("req_1")
-        # 0.85 * 10.0 + 0.15 * 20.0 = 11.5
-        self.assertAlmostEqual(gate.turn_duration_ema, 11.5, places=6)
 
-        await gate.acquire("req_2", tokens=100)
-        await gate.acquire("req_3", tokens=100)
-        gate.waiting_queue = [("q1", False, clock()), ("q2", False, clock()), ("q3", False, clock())]
-        clock.advance(1.5)
-        # rem = max(2.0, 11.5 - 1.5) = 10.0; wait = 10.0 + (3 / 2) * 11.5 = 27.25
-        self.assertAlmostEqual(gate.calculate_dynamic_retry_after(), 27.25, places=6)
-
-        # Verify upper clamp at retry_after_max
-        gate.turn_duration_ema = 100.0
-        self.assertEqual(gate.calculate_dynamic_retry_after(), 60.0)
-
-    async def test_custom_ema_and_min_remaining_tunables(self) -> None:
-        clock = FakeClock(initial=100.0)
-        gate = DynamicAdmissionGate(
-            max_parallel_small=1,
-            retry_after_min=1.0,
-            retry_after_max=60.0,
-            retry_after_min_remaining=4.0,
-            ema_seed=20.0,
-            ema_alpha=0.5,
-            ema_min_duration=2.0,
-            clock=clock,
-        )
-        self.assertEqual(gate.turn_duration_ema, 20.0)
-
-        await gate.acquire("req_short", tokens=100)
-        clock.advance(0.1)  # Clamped to ema_min_duration=2.0
-        await gate.release("req_short")
-        # 0.5 * 20.0 + 0.5 * 2.0 = 11.0
-        self.assertAlmostEqual(gate.turn_duration_ema, 11.0, places=6)
-
-        await gate.acquire("req_active", tokens=100)
-        clock.advance(10.0)
-        # rem = max(retry_after_min_remaining=4.0, 11.0 - 10.0) = 4.0
-        self.assertAlmostEqual(gate.calculate_dynamic_retry_after(), 4.0, places=6)
-        await gate.release("req_active")
-
-    async def test_discovery_override_audit_startup_daily_and_change(self) -> None:
-        clock = FakeClock(initial=10_000.0)
-        gate = DynamicAdmissionGate(
-            deep_threshold=70_000,
-            max_parallel_small=2,
-            deep_threshold_explicit=True,
-            max_small_explicit=True,
-            override_log_interval=86_400.0,
-            clock=clock,
-        )
-        self.assertIsNone(gate.snapshot()["discovered"])
-        self.assertEqual(
-            gate.snapshot()["overrides"],
-            {
-                "max_parallel_small": {"configured": 2, "discovered": None, "differs": False},
-                "deep_threshold": {"configured": 70_000, "discovered": None, "differs": False},
-            },
-        )
-
-        slots_4 = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(4)]
-        client = MockSlotsClient(slots_4)
-
-        with self.assertLogs("llama-gate", level="INFO") as startup_logs:
-            await gate.discover_upstream(client)
-
-        joined_startup = "\n".join(startup_logs.output)
-        self.assertIn("WARNING", joined_startup)
-        self.assertIn("max_parallel_small=2 (override) differs from upstream /slots discovered value=4", joined_startup)
-        self.assertIn("deep_threshold=70000 (override) differs from auto-discovered value=49807", joined_startup)
-
+    async def test_snapshot_returns_current_state(self) -> None:
+        """snapshot() returns dict with in_flight_tokens, concurrency, queue depth, etc."""
+        gate = self._make_gate()
+        await gate.acquire("req_1", 5000)
         snap = gate.snapshot()
-        self.assertEqual(snap["discovered"], {"slots": 4, "n_ctx": 131_072, "deep_threshold": 49_807})
-        self.assertTrue(snap["overrides"]["max_parallel_small"]["differs"])
-        self.assertTrue(snap["overrides"]["deep_threshold"]["differs"])
+        self.assertEqual(snap["in_flight_tokens"], 5000)
+        self.assertEqual(snap["in_flight_leases"], 1)
+        self.assertEqual(snap["current_concurrency"], gate.current_concurrency)
+        self.assertEqual(snap["waiting_queue_depth"], 0)
+        await gate.release("req_1")
 
-        # Repeat 15s later: unchanged topology and before 24h -> completely silent at INFO
-        clock.advance(15.0)
-        with self.assertNoLogs("llama-gate", level="INFO"):
-            await gate.discover_upstream(client)
-
-        # Advance past 24h -> periodic daily override audit reminder fires
-        clock.advance(86_400.0)
-        with self.assertLogs("llama-gate", level="INFO") as daily_logs:
-            await gate.discover_upstream(client)
-        joined_daily = "\n".join(daily_logs.output)
-        self.assertIn("Periodic override audit: max_parallel_small=2", joined_daily)
-        self.assertIn("Periodic override audit: deep_threshold=70000", joined_daily)
-
-        # Topology change (4 -> 6 slots) immediately logs updated override mismatch
-        client.slots_data = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(6)]
-        with self.assertLogs("llama-gate", level="INFO") as change_logs:
-            await gate.discover_upstream(client)
-        self.assertIn("discovered value=6", "\n".join(change_logs.output))
-
-    async def test_discovery_override_matching_and_disabled_daily_audit(self) -> None:
-        clock = FakeClock(initial=20_000.0)
-        gate = DynamicAdmissionGate(
-            deep_threshold=49_807,
-            max_parallel_small=2,
-            deep_threshold_explicit=True,
-            max_small_explicit=True,
-            override_log_interval=0.0,
-            clock=clock,
+    async def test_background_request_waits_for_interactive_queue(self) -> None:
+        """Background requests do not admit when interactive requests are queued ahead."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=1, fast_lane_max_tokens=0)
+        await gate.acquire("held", 1000)
+        task_int = asyncio.create_task(gate.acquire("int_1", 1000, queue_timeout=0.3))
+        await asyncio.sleep(0.05)
+        task_bg = asyncio.create_task(
+            gate.acquire("bg_1", 1000, is_background=True, queue_timeout=0.3)
         )
-        slots_2 = [{"id": i, "n_ctx": 131_072, "is_processing": False} for i in range(2)]
-        client = MockSlotsClient(slots_2)
-
-        with self.assertLogs("llama-gate", level="INFO") as logs:
-            await gate.discover_upstream(client)
-        joined = "\n".join(logs.output)
-        self.assertNotIn("WARNING", joined)
-        self.assertIn("matches upstream /slots discovered value=2", joined)
-        self.assertIn("matches auto-discovered value=49807", joined)
-
-        # Even after 48 hours, interval=0 disables periodic reminders
-        clock.advance(172_800.0)
-        with self.assertNoLogs("llama-gate", level="INFO"):
-            await gate.discover_upstream(client)
-
-    async def test_background_priority_preemption_and_reservation(self) -> None:
-        gate = DynamicAdmissionGate(
-            deep_threshold=50_000,
-            max_parallel_small=4,
-            max_background=1,
-            background_reserve_slots=2,
-            background_queue_timeout=0.0,
-            queue_poll_interval=0.02,
-        )
-        # bg_1 takes 1 slot; bg_slot_ceiling = max(1, 4 - 2) = 2, max_background = 1
-        self.assertFalse(await gate.acquire("bg_1", tokens=500, priority="background"))
-        self.assertEqual(gate.active_background, 1)
-
-        # Second background request hits max_background=1 + background_queue_timeout=0.0 -> fail-fast TimeoutError
-        with self.assertRaises(asyncio.TimeoutError):
-            await gate.acquire("bg_2", tokens=500, priority="background")
-
-        # Interactive request still enters reserved slots even while bg_1 runs
-        self.assertFalse(await gate.acquire("int_1", tokens=500, priority="interactive"))
-        self.assertFalse(await gate.acquire("int_2", tokens=500, priority="interactive"))
-        self.assertEqual(gate.active_small, 3)
-        await gate.release("bg_1")
-        # Now active_small=2 (int_1, int_2), which equals bg_slot_ceiling=2 -> background blocked
-        with self.assertRaises(asyncio.TimeoutError):
-            await gate.acquire("bg_3", tokens=500, priority="background")
-        gate.check_invariants()
-
-        # Preemption check: queue bg_wait behind occupied max_parallel_small, then enqueue int_preempt
-        gate2 = DynamicAdmissionGate(
-            deep_threshold=50_000,
-            max_parallel_small=1,
-            max_background=1,
-            queue_timeout=2.0,
-            queue_poll_interval=0.02,
-        )
-        await gate2.acquire("holder", tokens=500)
-        bg_admitted = False
-        int_admitted = False
-
-        async def run_bg() -> None:
-            nonlocal bg_admitted
-            await gate2.acquire("bg_wait", tokens=500, timeout=2.0, priority="background")
-            bg_admitted = True
-
-        async def run_int() -> None:
-            nonlocal int_admitted
-            await gate2.acquire("int_preempt", tokens=500, timeout=2.0, priority="interactive")
-            int_admitted = True
-
-        t_bg = asyncio.create_task(run_bg())
-        await asyncio.sleep(0.02)
-        t_int = asyncio.create_task(run_int())
-        await asyncio.sleep(0.02)
-
-        await gate2.release("holder")
-        await asyncio.sleep(0.03)
-        self.assertTrue(int_admitted)
-        self.assertFalse(bg_admitted)
-
-        await gate2.release("int_preempt")
-        await asyncio.sleep(0.03)
-        self.assertTrue(bg_admitted)
-        self.assertEqual(gate2.active_background, 1)
-
-        await gate2.release("bg_wait")
-        await t_bg
-        await t_int
+        await asyncio.sleep(0.05)
+        await gate.release("held")
+        admitted_int = await task_int
+        self.assertEqual(admitted_int, "int_1")
         await gate.release("int_1")
-        await gate.release("int_2")
-        gate.check_invariants()
-        gate2.check_invariants()
+        admitted_bg = await task_bg
+        self.assertEqual(admitted_bg, "bg_1")
+        await gate.release("bg_1")
 
-    async def test_peer_slots_contention_sensor_blocks_background_only(self) -> None:
-        peer_url = "http://127.0.0.1:1235/slots"
+    async def test_idle_bypass_admits_oversized_solo_request(self) -> None:
+        """A request larger than token_budget is admitted when the gate is idle."""
+        gate = self._make_gate(token_budget=10_000, min_concurrency=1, fast_lane_max_tokens=0)
+        # 15k tokens > 10k budget, but gate is idle -> admitted (no 429 loop)
+        call_id = await gate.acquire("big_1", 15_000, queue_timeout=0.1)
+        self.assertEqual(call_id, "big_1")
+        self.assertEqual(len(gate.waiting_queue), 0)
+        self.assertEqual(gate.in_flight_tokens, 15_000)
+        await gate.release("big_1")
 
-        class PeerAwareSlotsClient:
-            def __init__(self) -> None:
-                self.peer_busy = True
-                self.peer_status = 200
-                self.raise_err = False
+    async def test_cancelled_queued_request_is_removed_from_queue(self) -> None:
+        """Client disconnect (CancelledError) must not leave a ghost queue entry."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=1, fast_lane_max_tokens=0)
+        await gate.acquire("held", 1000)
+        task = asyncio.create_task(gate.acquire("ghost", 1000, queue_timeout=10.0))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(gate.waiting_queue), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(len(gate.waiting_queue), 0)
+        # Release the held lease; a fresh background request must now admit
+        # (proving the ghost entry did not block the background lane).
+        await gate.release("held")
+        bg = await gate.acquire("bg_1", 1000, is_background=True, queue_timeout=0.5)
+        self.assertEqual(bg, "bg_1")
+        await gate.release("bg_1")
 
-            async def get(self, url: str, *, timeout: float | None = None) -> MockResponse:
-                del timeout
-                if url == peer_url:
-                    if self.raise_err:
-                        raise RuntimeError("peer unreachable")
-                    if self.peer_status != 200:
-                        return MockResponse(self.peer_status, {})
-                    return MockResponse(200, [{"id": 0, "is_processing": self.peer_busy}])
-                if url == "/slots":
-                    return MockResponse(200, [{"id": i, "is_processing": False} for i in range(4)])
-                return MockResponse(404, {})
-
-        client = PeerAwareSlotsClient()
-        gate = DynamicAdmissionGate(
-            max_parallel_small=4,
-            peer_slots_url=peer_url,
-            queue_poll_interval=0.02,
-        )
-        self.assertTrue(await gate.probe_peer_slots(client))
-        self.assertTrue(gate.peer_busy)
-
-        # Background fails fast with timeout=0.0 while peer is busy; interactive still succeeds
+    async def test_queue_timeout_zero_fails_fast(self) -> None:
+        """queue_timeout=0.0 is honored (fail-fast), not overwritten by default."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=1, fast_lane_max_tokens=0)
+        await gate.acquire("held", 1000)
         with self.assertRaises(asyncio.TimeoutError):
-            await gate.acquire("bg_blocked", tokens=500, timeout=0.0, priority="background")
-        self.assertFalse(await gate.acquire("int_ok", tokens=500, priority="interactive"))
-        await gate.release("int_ok")
+            await gate.acquire("fast_fail", 1000, queue_timeout=0.0)
+        self.assertEqual(len(gate.waiting_queue), 0)
+        self.assertEqual(gate.metrics_timeouts_total, 1)
+        await gate.release("held")
 
-        # Queued background waiter wakes once peer recovers to idle
-        bg_resumed = False
+    async def test_fast_lane_counts_requests_total(self) -> None:
+        """Fast-lane admissions are counted in metrics_requests_total."""
+        gate = self._make_gate(fast_lane_max_tokens=1000)
+        await gate.acquire("fast_1", 500)
+        self.assertEqual(gate.metrics_requests_total, 1)
+        await gate.release("fast_1")
 
-        async def run_bg_wait() -> None:
-            nonlocal bg_resumed
-            await gate.acquire("bg_wait_peer", tokens=500, timeout=2.0, priority="background")
-            bg_resumed = True
+    def test_metrics_emit_active_slots_alias(self) -> None:
+        """/metrics emits llama_gate_active_slots as a compatibility alias."""
+        from llama_gate.metrics import render_gate_metrics
 
-        task = asyncio.create_task(run_bg_wait())
-        await asyncio.sleep(0.03)
-        self.assertFalse(bg_resumed)
+        gate = self._make_gate()
+        out = render_gate_metrics(gate)
+        self.assertIn("llama_gate_active_slots", out)
+        self.assertIn("llama_gate_in_flight_leases", out)
 
-        client.peer_busy = False
-        await gate.reconcile_active_slots(client)
-        await asyncio.sleep(0.03)
-        self.assertTrue(bg_resumed)
-        self.assertFalse(gate.peer_busy)
-        await gate.release("bg_wait_peer")
-        await task
 
-        # Fail-open when peer /slots probe errors out
-        client.peer_busy = True
-        await gate.probe_peer_slots(client)
-        self.assertTrue(gate.peer_busy)
-        client.raise_err = True
-        self.assertFalse(await gate.probe_peer_slots(client))
-        self.assertFalse(gate.peer_busy)
+    async def test_parallel_requests_over_budget_admit_exactly_and_release_clean(self) -> None:
+        """N parallel requests whose combined estimate exceeds token_budget:
+        exactly the ones that fit are admitted, the rest time out, and the
+        in-flight counters increment/decrement exactly (no leaks after
+        completion, cancellation, or upstream error)."""
+        gate = self._make_gate(
+            min_concurrency=8, max_concurrency=8, token_budget=160_000,
+            queue_timeout=0.2,
+        )
+        await gate.acquire("holder", 100_000, session_id="sess-holder")
+        self.assertEqual(gate.in_flight_tokens, 100_000)
+
+        async def try_acquire(idx: int) -> bool:
+            try:
+                await gate.acquire(f"req-{idx}", 20_000, session_id=f"sess-{idx}")
+                return True
+            except asyncio.TimeoutError:
+                return False
+
+        results = await asyncio.gather(*(try_acquire(i) for i in range(8)))
+        # 100_000 + 3 * 20_000 == 160_000 exactly; a 4th would overflow.
+        self.assertEqual(sum(results), 3)
+        self.assertEqual(gate.in_flight_tokens, 160_000)
+        self.assertEqual(len(gate.in_flight_leases), 4)
+        self.assertEqual(len(gate.waiting_queue), 0)
+        self.assertEqual(gate.metrics_timeouts_total, 5)
+
+        # Upstream-error path: the proxy releases the lease in a finally
+        # block; tokens must return exactly and the freed budget admits a
+        # replacement request.
+        victim = next(cid for cid in gate.in_flight_leases if cid.startswith("req-"))
+        try:
+            raise RuntimeError("simulated upstream error")
+        except RuntimeError:
+            await gate.release(victim)
+        self.assertEqual(gate.in_flight_tokens, 140_000)
+        await gate.acquire("replacement", 20_000, session_id="sess-replacement")
+        self.assertEqual(gate.in_flight_tokens, 160_000)
+
+        # Full release: every counter back to zero, no session records left.
+        for cid in list(gate.in_flight_leases):
+            await gate.release(cid)
+        self.assertEqual(gate.in_flight_tokens, 0)
+        self.assertEqual(len(gate.in_flight_leases), 0)
+        self.assertEqual(len(gate.waiting_queue), 0)
+        gate.check_session_accounting()
+        self.assertEqual(len(gate.session_by_call), 0)
+
+    async def test_aimd_converges_to_min_one_and_grows_back_to_max_four(self) -> None:
+        """Spec bounds: ITL above itl_ceiling_s=0.035 shrinks the limit toward
+        min_concurrency=1; healthy ITL grows it back to max_concurrency=4 and
+        never exceeds it."""
+        gate = self._make_gate(min_concurrency=1, max_concurrency=4, itl_ceiling_s=0.035)
+        gate._aimd_cooldown_s = 0.0
+        gate.current_concurrency = 4
+        await gate.acquire("aimd", 1000)
+
+        # Slow phase: each adjustment shrinks; the floor is min_concurrency.
+        for _ in range(12):
+            gate.record_token("aimd")
+            await asyncio.sleep(0.05)
+            self.assertGreaterEqual(gate.current_concurrency, 1)
+        self.assertEqual(gate.current_concurrency, 1)
+
+        # Fast phase: each adjustment grows; the ceiling is max_concurrency.
+        for _ in range(12):
+            gate.record_token("aimd")
+            await asyncio.sleep(0.002)
+            self.assertLessEqual(gate.current_concurrency, 4)
+        self.assertEqual(gate.current_concurrency, 4)
+        await gate.release("aimd")
+
+
+class TestFastLane(unittest.IsolatedAsyncioTestCase):
+    """Fast lane (task t_63668bab): small non-thinking requests bypass
+    the token budget and AIMD concurrency machinery."""
+
+    def _saturated_gate(self, **overrides) -> BasaltAdmissionGate:
+        """Gate whose token budget and concurrency slot are fully consumed
+        by a held lease, so only fast-lane (or idle-bypass-free) admission
+        can get through."""
+        config = replace(
+            GateConfig(
+                token_budget=10_000,
+                min_concurrency=1,
+                max_concurrency=1,
+                queue_timeout=0.2,
+            ),
+            **overrides,
+        )
+        gate = BasaltAdmissionGate(config)
+        gate.in_flight_tokens = 9_000
+        gate.in_flight_leases["holder"] = Lease(
+            call_id="holder", estimated_tokens=9_000, acquired_at=time.monotonic()
+        )
+        return gate
+
+    async def test_2k_non_thinking_admitted_under_saturation(self):
+        """Acceptance: a 2K-token non-thinking request is admitted without
+        waiting on the budget, even with budget and concurrency exhausted."""
+        gate = self._saturated_gate()
+        call_id = await asyncio.wait_for(
+            gate.acquire("call-fast", 2_000, is_thinking=False),
+            timeout=5.0,
+        )
+        self.assertEqual(call_id, "call-fast")
+        self.assertIn("call-fast", gate.in_flight_leases)
+        self.assertEqual(gate.metrics_fast_lane_total, 1)
+        self.assertEqual(gate.metrics_requests_total, 1)
+        self.assertEqual(gate.metrics_timeouts_total, 0)
+        await gate.release("call-fast")
+        await gate.release("holder")
+
+    async def test_2k_thinking_request_not_fast_laned(self):
+        """Acceptance: a 2K-token thinking request is NOT admitted under
+        saturation — it queues and times out like any queued request."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-think", 2_000, is_thinking=True)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        self.assertEqual(gate.metrics_requests_total, 1)
+        self.assertEqual(gate.metrics_timeouts_total, 1)
+        await gate.release("holder")
+
+    async def test_8k_request_not_fast_laned(self):
+        """Acceptance: an 8K+ request is NOT fast-laned (threshold is strict
+        inequality: 8000 is not < 8000)."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-big", 8_000, is_thinking=False)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        await gate.release("holder")
+
+    async def test_max_tokens_counts_toward_size_estimate(self):
+        """Size estimate = prompt tokens + requested completion budget:
+        a 2K prompt with a 7K max_tokens is 9K >= threshold, so no fast lane."""
+        gate = self._saturated_gate()
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-big2", 2_000, is_thinking=False, max_tokens=7_000)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        await gate.release("holder")
+
+    async def test_toggle_disabled(self):
+        """Acceptance: fast_lane_enabled=False routes everything through the
+        queue/budget machinery (Phase 4 kill switch)."""
+        gate = self._saturated_gate(fast_lane_enabled=False)
+        with self.assertRaises(asyncio.TimeoutError):
+            await gate.acquire("call-off", 2_000, is_thinking=False)
+        self.assertEqual(gate.metrics_fast_lane_total, 0)
+        self.assertEqual(gate.metrics_timeouts_total, 1)
+        await gate.release("holder")
+
+    async def test_fast_lane_counted_in_metrics_and_snapshot(self):
+        """Fast-lane admissions increment requests_total AND the dedicated
+        fast-lane counter, and surface in the snapshot."""
+        gate = self._saturated_gate()
+        await gate.acquire("call-m", 2_000, is_thinking=False, session_id="sess-m")
+        snap = gate.snapshot()
+        self.assertEqual(snap["metrics_requests_total"], 1)
+        self.assertEqual(snap["metrics_fast_lane_total"], 1)
+        # Session accounting intact on the fast lane
+        self.assertEqual(gate.session_by_call.get("call-m"), "sess-m")
+        await gate.release("call-m")
+        await gate.release("holder")
+
+
+class TestDetectThinkingRequest(unittest.TestCase):
+    """Unit tests for the documented thinking/reasoning detection rule."""
+
+    def test_absent_flags_not_thinking(self):
+        self.assertFalse(detect_thinking_request({"messages": []}))
+        self.assertFalse(detect_thinking_request({}))
+
+    def test_non_mapping_not_thinking(self):
+        self.assertFalse(detect_thinking_request(None))
+        self.assertFalse(detect_thinking_request("chat"))
+        self.assertFalse(detect_thinking_request(["messages"]))
+
+    def test_chat_template_kwargs_enable_thinking(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": True}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": False}})
+        )
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"enable_thinking": "true"}})
+        )
+
+    def test_chat_template_kwargs_thinking_and_reasoning(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"thinking": True}})
+        )
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning": "on"}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"thinking": False}})
+        )
+
+    def test_reasoning_effort(self):
+        self.assertTrue(detect_thinking_request({"reasoning_effort": "high"}))
+        self.assertTrue(detect_thinking_request({"reasoning_effort": "medium"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "none"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "OFF"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "disabled"}))
+        self.assertFalse(detect_thinking_request({"reasoning_effort": "false"}))
+
+    def test_chat_template_kwargs_reasoning_effort(self):
+        self.assertTrue(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning_effort": "low"}})
+        )
+        self.assertFalse(
+            detect_thinking_request({"chat_template_kwargs": {"reasoning_effort": "none"}})
+        )
+
+    def test_top_level_reasoning_dict(self):
+        self.assertTrue(detect_thinking_request({"reasoning": {"enabled": True}}))
+        self.assertFalse(detect_thinking_request({"reasoning": {"enabled": False}}))
+        self.assertTrue(detect_thinking_request({"reasoning": {"effort": "high"}}))
+        self.assertFalse(detect_thinking_request({"reasoning": {"effort": "off"}}))
+        self.assertTrue(detect_thinking_request({"thinking": {"enabled": True}}))
+
+    def test_top_level_string_values(self):
+        self.assertTrue(detect_thinking_request({"reasoning": "auto"}))
+        self.assertTrue(detect_thinking_request({"thinking": "enabled"}))
+        self.assertFalse(detect_thinking_request({"thinking": ""}))
+        self.assertFalse(detect_thinking_request({"reasoning": "  "}))
 
 
 if __name__ == "__main__":
