@@ -353,8 +353,8 @@ def create_app(
         upstream_metrics = ""
         if client is not None:
             try:
-                resp = await client.get("/metrics", timeout=cfg.probe_timeout)
-                if resp.status_code == 200:
+                resp = await client.get("/metrics?format=prometheus", timeout=cfg.probe_timeout)
+                if resp.status_code == 200 and not resp.text.lstrip().startswith(("{", "[")):
                     upstream_metrics = resp.text
             except Exception as exc:
                 logger.debug("Failed to fetch upstream /metrics: %s", exc)
