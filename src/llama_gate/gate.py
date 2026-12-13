@@ -247,7 +247,6 @@ class BasaltAdmissionGate:
     async def _reclaim_stale_leases(self) -> None:
         """Reclaim leases older than watchdog_ttl."""
         async with self._lock:
-            now = time.monotonic()
             stale_ids = [
                 call_id
                 for call_id, lease in self.in_flight_leases.items()

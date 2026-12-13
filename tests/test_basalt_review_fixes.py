@@ -247,8 +247,9 @@ class TestMetricsCompatSeries(unittest.TestCase):
         )
         gate = BasaltAdmissionGate(cfg)
         # Simulate lane membership directly on leases.
-        from llama_gate.gate import Lease
         import time
+
+        from llama_gate.gate import Lease
 
         gate.in_flight_leases["fast_1"] = Lease(
             call_id="fast_1", estimated_tokens=500, acquired_at=time.monotonic(), is_fast_lane=True
@@ -303,8 +304,9 @@ class TestHealthDualKeys(unittest.IsolatedAsyncioTestCase):
             watchdog_ttl=300.0,
         )
         gate = BasaltAdmissionGate(cfg)
-        from llama_gate.gate import Lease
         import time
+
+        from llama_gate.gate import Lease
 
         gate.in_flight_leases["fast_1"] = Lease(
             call_id="fast_1", estimated_tokens=500, acquired_at=time.monotonic(), is_fast_lane=True
