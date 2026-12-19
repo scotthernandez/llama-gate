@@ -75,17 +75,18 @@ module admission_gate {
     idx >= 0,
     idx < waitingQueue.length(),
     val entry = waitingQueue[idx]
+    val bgAllowed = not(entry.isBackground and (peerBusy or backgroundInFlight >= MAX_BACKGROUND))
     if (inFlight.keys().size() == 0) {
-      // Idle bypass: admit unconditionally when gate is completely idle.
-      true
+      // Idle bypass: solo oversized interactive requests still run;
+      // background caps (peerBusy / MAX_BACKGROUND) apply even when idle.
+      bgAllowed
     } else {
       val effectiveConcurrency =
         if (peerBusy) maxInt(1, currentConcurrency / 2) else currentConcurrency
       all {
-        not(peerBusy and entry.isBackground),
+        bgAllowed,
         inFlight.keys().size() < effectiveConcurrency,
         inFlightTokens + entry.estimatedTokens <= TOKEN_BUDGET,
-        not(entry.isBackground and backgroundInFlight >= MAX_BACKGROUND),
         not(entry.isBackground and hasInteractiveWaiting(waitingQueue)),
       }
     }
@@ -107,13 +108,15 @@ module admission_gate {
   }
 
   // Mirrors the fast-lane path in BasaltAdmissionGate.acquire():
-  // bypasses token_budget, max_background, peer_busy, and queue ordering.
+  // bypasses token_budget and AIMD concurrency, while honoring
+  // fast_lane_max_concurrency and background caps (max_background / peer_busy).
   action fastLaneAcquire(reqId: int, estimatedTokens: int, isBackground: bool): bool = all {
     IDS.contains(reqId),
     not(queueIds(waitingQueue).contains(reqId)),
     not(inFlight.keys().contains(reqId)),
     estimatedTokens < FAST_LANE_MAX_TOKENS,
     countFastLane(inFlight) < FAST_LANE_MAX_CONCURRENCY,
+    not(isBackground and (peerBusy or backgroundInFlight >= MAX_BACKGROUND)),
     inFlight' = inFlight.put(reqId, {
       estimatedTokens: estimatedTokens,
       leasedAt: clock,
@@ -335,9 +338,14 @@ module admission_gate {
     queueIds(waitingQueue).intersect(inFlight.keys()).size() == 0,
   }
 
-  // Idle deadlock freedom: when completely idle, any queued head request can run.
+  // Idle deadlock freedom: when completely idle, an admissible head request can run.
   val progressEnabledInv: bool =
-    (inFlight.keys().size() == 0 and waitingQueue.length() > 0) implies canAdmit(0)
+    (inFlight.keys().size() == 0 and waitingQueue.length() > 0 and
+      (not(waitingQueue[0].isBackground) or (not(peerBusy) and backgroundInFlight < MAX_BACKGROUND)))
+      implies canAdmit(0)
+
+  val strictBackgroundCapInv: bool =
+    backgroundInFlight <= MAX_BACKGROUND
 
   val safetyInv: bool = all {
     nonNegativeCountersInv,
@@ -345,14 +353,10 @@ module admission_gate {
     backgroundConservationInv,
     aimdBoundsInv,
     fastLaneCapInv,
+    strictBackgroundCapInv,
     queueDisjointnessInv,
     progressEnabledInv,
   }
-
-  // --- Strict policy invariant (NOT currently enforced by fast-lane bypass) ---
-  // Run manually with: quint run spec/admission_gate.qnt --invariant=strictBackgroundCapInv
-  val strictBackgroundCapInv: bool =
-    backgroundInFlight <= MAX_BACKGROUND
 
   // --- Executable scenario tests (quint test) ---
 

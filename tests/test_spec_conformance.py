@@ -276,11 +276,13 @@ class TestSpecConformance(unittest.TestCase):
         quint_text = QUINT_SPEC_PATH.read_text(encoding="utf-8")
         for symbol in (
             "module admission_gate",
-            "mutualExclusionInv",
             "nonNegativeCountersInv",
-            "leaseConservationInv",
+            "tokenConservationInv",
+            "backgroundConservationInv",
+            "aimdBoundsInv",
+            "fastLaneCapInv",
+            "strictBackgroundCapInv",
             "queueDisjointnessInv",
-            "noStarvationBypassInv",
             "progressEnabledInv",
             "safetyInv",
         ):

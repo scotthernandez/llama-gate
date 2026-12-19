@@ -271,9 +271,19 @@ class BasaltAdmissionGate:
 
     def _can_admit_locked(self, entry: QueueEntry) -> bool:
         """Check if a queue entry can be admitted (must hold lock)."""
+        # Background hard caps apply even when the gate is idle.
+        if entry.is_background:
+            if self._peer_busy:
+                return False
+            if (
+                self.config.max_background is not None
+                and self._background_in_flight >= self.config.max_background
+            ):
+                return False
+
         # Idle bypass: when the gate is completely idle, admit unconditionally
-        # so a solo oversized request (e.g. 165k-192k tokens vs 160k budget)
-        # runs instead of 429-looping forever.
+        # (subject to the background guards above) so a solo oversized request
+        # (e.g. 165k-192k tokens vs 160k budget) runs instead of 429-looping.
         if not self.in_flight_leases:
             return True
 
@@ -283,9 +293,6 @@ class BasaltAdmissionGate:
         if self._peer_busy:
             # Halve concurrency when peer is busy (minimum 1)
             effective_concurrency = max(1, self.current_concurrency // 2)
-            # Background requests are blocked entirely when peer is busy
-            if entry.is_background:
-                return False
 
         # Check concurrency limit
         if len(self.in_flight_leases) >= effective_concurrency:
@@ -295,14 +302,6 @@ class BasaltAdmissionGate:
         if self.in_flight_tokens + entry.estimated_tokens > self.config.token_budget:
             return False
 
-        # Fix #1: Background lane hard cap (max_background); None = unbounded
-        if (
-            entry.is_background
-            and self.config.max_background is not None
-            and self._background_in_flight >= self.config.max_background
-        ):
-            return False
-
         # Background requests: no interactive waiters ahead
         if entry.is_background:
             if any(not q.is_background for q in self.waiting_queue):
@@ -310,26 +309,35 @@ class BasaltAdmissionGate:
 
         return True
 
+    def _admit_queue_locked(self) -> None:
+        """Sort queue (interactive first, FIFO within lane) and admit from head."""
+        self.waiting_queue.sort(
+            key=lambda q: (1 if q.is_background else 0, q.enqueued_at)
+        )
+        admitted_any = False
+        while self.waiting_queue:
+            entry = self.waiting_queue[0]
+            if not self._can_admit_locked(entry):
+                break
+            self.waiting_queue.pop(0)
+            self._admit_now(
+                entry.call_id,
+                entry.estimated_tokens,
+                entry.is_background,
+                entry.session_id,
+            )
+            admitted_any = True
+        if admitted_any:
+            self._cond.notify_all()
+
     def _admit_if_possible_locked(self, call_id: str) -> bool:
-        """Try to admit this specific request if possible (must hold lock). Returns True if admitted."""
-        # Already admitted?
+        """Try to admit requests in strict lane/FIFO order; return True if call_id was admitted."""
         if call_id in self.in_flight_leases:
             return True
-
-        # Find this request in the queue
-        entry = next((q for q in self.waiting_queue if q.call_id == call_id), None)
-        if entry is None:
-            return False  # Not in queue (already timed out or never enqueued)
-
-        # Check if admissible
-        if not self._can_admit_locked(entry):
+        if not any(q.call_id == call_id for q in self.waiting_queue):
             return False
-
-        # Admit it
-        self.waiting_queue.remove(entry)
-        self._admit_now(call_id, entry.estimated_tokens, entry.is_background, entry.session_id)
-        self._cond.notify_all()
-        return True
+        self._admit_queue_locked()
+        return call_id in self.in_flight_leases
 
     async def acquire(
         self,
@@ -372,11 +380,19 @@ class BasaltAdmissionGate:
                 and not is_thinking
                 and estimated_tokens + max_tokens < self.config.fast_lane_max_tokens
             ):
+                # Background hard caps (max_background / peer_busy) apply even on fast lane.
+                bg_blocked = is_background and (
+                    self._peer_busy
+                    or (
+                        self.config.max_background is not None
+                        and self._background_in_flight >= self.config.max_background
+                    )
+                )
                 # Check fast-lane concurrency ceiling
                 fast_lane_in_flight = sum(
                     1 for lease in self.in_flight_leases.values() if lease.is_fast_lane
                 )
-                if fast_lane_in_flight < fast_lane_limit:
+                if not bg_blocked and fast_lane_in_flight < fast_lane_limit:
                     self.metrics_requests_total += 1
                     self.metrics_fast_lane_total += 1
                     self._admit_now(
@@ -507,21 +523,7 @@ class BasaltAdmissionGate:
 
     async def _try_admit_queue(self) -> None:
         """Try to admit requests from the queue (must hold lock)."""
-        # Sort queue: interactive first, then background; FIFO within each lane
-        self.waiting_queue.sort(
-            key=lambda q: (1 if q.is_background else 0, q.enqueued_at)
-        )
-
-        # Try to admit as many as possible
-        while self.waiting_queue:
-            entry = self.waiting_queue[0]
-            if not self._can_admit_locked(entry):
-                break
-
-            self.waiting_queue.pop(0)
-            self._admit_now(entry.call_id, entry.estimated_tokens, entry.is_background, entry.session_id)
-            # Notify all waiters (not just one) since multiple may now be admissible
-            self._cond.notify_all()
+        self._admit_queue_locked()
 
     async def release(self, call_id: str, *, ttft: float | None = None) -> None:
         """

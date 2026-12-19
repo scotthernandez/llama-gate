@@ -34,16 +34,9 @@
 - **`backgroundConservationInv`**: `backgroundInFlight` equals the exact count of background leases in `inFlight`.
 - **`aimdBoundsInv`**: `MIN_CONCURRENCY <= currentConcurrency <= MAX_CONCURRENCY`.
 - **`fastLaneCapInv`**: Concurrent fast-lane leases never exceed `FAST_LANE_MAX_CONCURRENCY`.
+- **`strictBackgroundCapInv`**: `backgroundInFlight <= MAX_BACKGROUND` across both queued and fast-lane admissions.
 - **`queueDisjointnessInv`**: Waiting request IDs are unique and disjoint from `inFlight`.
-- **`progressEnabledInv`**: Whenever the gate is completely idle and `waitingQueue` is non-empty, the head entry is eligible for immediate admission (no idle deadlock).
-
-### Known Policy Gaps (Diagnostic Invariants)
-
-- **`strictBackgroundCapInv`** (`backgroundInFlight <= MAX_BACKGROUND`): *Expected to fail* under the current `gate.py` fast-lane implementation because `acquire()` bypasses `max_background` when admitting fast-lane requests. Run manually to reproduce the counterexample trace:
-  ```bash
-  npx --yes @informalsystems/quint run spec/admission_gate.qnt \
-    --invariant=strictBackgroundCapInv --max-samples=2000 --max-steps=20
-  ```
+- **`progressEnabledInv`**: Whenever the gate is completely idle and the head entry is eligible under background caps, it can be admitted immediately (no idle deadlock).
 
 ---
 
