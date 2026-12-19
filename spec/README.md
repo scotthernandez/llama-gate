@@ -1,6 +1,8 @@
 # Formal Specification (`Quint`)
 
-[`admission_gate.qnt`](admission_gate.qnt) models the state machine of [`DynamicAdmissionGate`](../src/llama_gate/gate.py) in [Quint](https://quint-lang.org/), a typed, executable specification language based on TLA+.
+[`admission_gate.qnt`](admission_gate.qnt) models the state machine of [`BasaltAdmissionGate`](../src/llama_gate/gate.py) (v0.3.0) in [Quint](https://quint-lang.org/), a typed, executable specification language based on TLA+.
+
+> **Maintenance rule:** Whenever `src/llama_gate/gate.py` changes admission, fast-lane, AIMD, priority-lane, timeout, or watchdog semantics, update `admission_gate.qnt` and this README in the same commit/PR (see [`AGENTS.md`](../AGENTS.md)).
 
 ---
 
@@ -8,26 +10,40 @@
 
 | Quint Element | Python Equivalent (`src/llama_gate/gate.py`) |
 | :--- | :--- |
-| `maxParallelSmall` | `DynamicAdmissionGate.max_parallel_small` |
-| `activeSmall`, `activeDeep` | `DynamicAdmissionGate.active_small`, `active_deep` |
-| `waitingQueue` | `DynamicAdmissionGate.waiting_queue` |
-| `inFlight` | `DynamicAdmissionGate.in_flight` |
-| `canAdmit(idx)` | `DynamicAdmissionGate._can_admit_locked(idx)` |
-| `admit(idx)` / `release(reqId)` | `acquire()` admission / `release()` |
+| `TOKEN_BUDGET` | `config.token_budget` (scaled: 1 unit = 1K tokens) |
+| `currentConcurrency` | `BasaltAdmissionGate.current_concurrency` (`[min_concurrency, max_concurrency]`) |
+| `inFlightTokens` | `BasaltAdmissionGate.in_flight_tokens` |
+| `backgroundInFlight` | `BasaltAdmissionGate._background_in_flight` |
+| `peerBusy` | `BasaltAdmissionGate._peer_busy` |
+| `waitingQueue` | `BasaltAdmissionGate.waiting_queue` |
+| `inFlight` | `BasaltAdmissionGate.in_flight_leases` |
+| `fastLaneAcquire(...)` | Fast-lane path in `acquire()` (`fast_lane_enabled`, `fast_lane_max_concurrency`) |
+| `canAdmit(idx)` / `admit(idx)` | `_can_admit_locked()` / `_admit_now()` |
+| `release(reqId)` | `release()` |
 | `cancelQueued(idx)` / `timeoutQueued(idx)` | `acquire()` cancellation / `queue_timeout` cleanup |
-| `reclaimStale(reqId)` | `reclaim_stale_leases()` (`watchdog_ttl`) |
-| `discoverTopology(newSlots)` | `discover_upstream()` (`/slots` resize) |
+| `reclaimStale(reqId)` | `_reclaim_stale_leases()` (`watchdog_ttl`) |
+| `aimdUpdate(itlViolation)` | `_update_concurrency()` |
+| `setPeerBusy(busy)` | `_peer_probe_loop()` |
 
 ---
 
 ## Safety Invariants Checked (`safetyInv`)
 
-- **`mutualExclusionInv`** (`LG-ADM-02`): At most one deep request runs at a time, and deep requests never overlap with small requests.
-- **`nonNegativeCountersInv`**: `activeSmall >= 0` and `activeDeep >= 0`.
-- **`leaseConservationInv`**: `activeSmall` and `activeDeep` match the exact counts in `inFlight`.
+- **`nonNegativeCountersInv`**: `inFlightTokens >= 0` and `backgroundInFlight >= 0`.
+- **`tokenConservationInv`**: `inFlightTokens` equals the exact sum of `estimatedTokens` across `inFlight`.
+- **`backgroundConservationInv`**: `backgroundInFlight` equals the exact count of background leases in `inFlight`.
+- **`aimdBoundsInv`**: `MIN_CONCURRENCY <= currentConcurrency <= MAX_CONCURRENCY`.
+- **`fastLaneCapInv`**: Concurrent fast-lane leases never exceed `FAST_LANE_MAX_CONCURRENCY`.
 - **`queueDisjointnessInv`**: Waiting request IDs are unique and disjoint from `inFlight`.
-- **`noStarvationBypassInv`** (`LG-ADM-03`): No small request is admitted while an older deep request sits ahead of it in `waitingQueue`.
-- **`progressEnabledInv`**: Whenever all slots are idle and `waitingQueue` is non-empty, the head entry is eligible for immediate admission (no idle deadlock).
+- **`progressEnabledInv`**: Whenever the gate is completely idle and `waitingQueue` is non-empty, the head entry is eligible for immediate admission (no idle deadlock).
+
+### Known Policy Gaps (Diagnostic Invariants)
+
+- **`strictBackgroundCapInv`** (`backgroundInFlight <= MAX_BACKGROUND`): *Expected to fail* under the current `gate.py` fast-lane implementation because `acquire()` bypasses `max_background` when admitting fast-lane requests. Run manually to reproduce the counterexample trace:
+  ```bash
+  npx --yes @informalsystems/quint run spec/admission_gate.qnt \
+    --invariant=strictBackgroundCapInv --max-samples=2000 --max-steps=20
+  ```
 
 ---
 

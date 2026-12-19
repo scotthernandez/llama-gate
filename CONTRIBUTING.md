@@ -40,5 +40,6 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_cli_and_config.py"
 
 1. Create a focused branch for your change.
 2. Add or update unit/integration tests covering the new behavior or bug fix.
-3. Update documentation in `README.md` or `docs/` if configuration, metrics, or CLI flags changed.
-4. Ensure `ruff check src tests` and `pytest -v` pass cleanly.
+3. If you changed admission, fast-lane, AIMD, priority-lane, timeout, or watchdog logic in `src/llama_gate/gate.py`, update `spec/admission_gate.qnt` and `spec/README.md` and run `quint typecheck`, `quint test`, and `quint run --invariant=safetyInv`.
+4. Update documentation in `README.md` or `docs/` if configuration, metrics, or CLI flags changed.
+5. Ensure `ruff check src tests` and `pytest -v` pass cleanly.

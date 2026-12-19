@@ -1,37 +1,49 @@
-// Formal executable specification for llama-gate's DynamicAdmissionGate.
+// Formal executable specification for llama-gate's BasaltAdmissionGate (v0.3.0).
 //
-// Models concurrent small-slot admission, solitary deep-turn exclusion,
-// FIFO anti-starvation, queue cancellation/timeout, watchdog lease reclamation,
-// and non-preemptive upstream /slots topology resizing.
+// Models src/llama_gate/gate.py:
+//   - Token-budget admission (inFlightTokens + estimatedTokens <= TOKEN_BUDGET)
+//   - Idle bypass (solo request admitted even if > TOKEN_BUDGET)
+//   - Fast-lane bypass (small non-thinking requests capped by FAST_LANE_MAX_CONCURRENCY)
+//   - AIMD concurrency clamped to [MIN_CONCURRENCY, MAX_CONCURRENCY]
+//   - Background lane cap (MAX_BACKGROUND) and interactive-first priority
+//   - Optional peer_busy throttling (halves effective concurrency, blocks queued background)
+//   - Queue cancellation/timeout and watchdog stale lease reclamation
+//
+// NOTE: Keep this spec in sync with src/llama_gate/gate.py (see AGENTS.md and spec/README.md).
 module admission_gate {
   type QueueEntry = {
     id: int,
-    isDeep: bool,
+    estimatedTokens: int,
     enqueuedAt: int,
+    isBackground: bool,
   }
 
   type Lease = {
-    isDeep: bool,
+    estimatedTokens: int,
     leasedAt: int,
+    isBackground: bool,
+    isFastLane: bool,
   }
 
-  type AdmitRecord = {
-    id: int,
-    isDeep: bool,
-    skippedDeep: bool,
-  }
-
+  // Scaled token units (1 unit = 1K tokens) for compact state-space exploration.
   pure val IDS: Set[int] = Set(1, 2, 3, 4, 5, 6)
+  pure val TOKEN_BUDGET: int = 160
+  pure val TOKEN_SIZES: Set[int] = Set(4, 20, 80, 180)
+  pure val FAST_LANE_MAX_TOKENS: int = 8
+  pure val FAST_LANE_MAX_CONCURRENCY: int = 2
+  pure val MIN_CONCURRENCY: int = 1
+  pure val MAX_CONCURRENCY: int = 4
+  pure val MAX_BACKGROUND: int = 1
   pure val WATCHDOG_TTL: int = 5
   pure val QUEUE_TIMEOUT: int = 3
 
-  var maxParallelSmall: int
-  var activeSmall: int
-  var activeDeep: int
+  var currentConcurrency: int
+  var inFlightTokens: int
+  var backgroundInFlight: int
+  var peerBusy: bool
   var waitingQueue: List[QueueEntry]
   var inFlight: int -> Lease
   var clock: int
-  var admittedLog: List[AdmitRecord]
 
   // --- Pure helpers ---
 
@@ -41,63 +53,114 @@ module admission_gate {
   pure def mapRemove(m: int -> a, k: int): int -> a =
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
 
-  pure def hasDeepAhead(q: List[QueueEntry], idx: int): bool =
-    q.slice(0, idx).indices().exists(i => q[i].isDeep)
-
   pure def queueIds(q: List[QueueEntry]): Set[int] =
     q.indices().map(i => q[i].id)
 
-  // Mirrors DynamicAdmissionGate._can_admit_locked(idx) in src/llama_gate/gate.py
+  pure def hasInteractiveWaiting(q: List[QueueEntry]): bool =
+    q.indices().exists(i => not(q[i].isBackground))
+
+  pure def sumLeaseTokens(m: int -> Lease): int =
+    m.keys().fold(0, (acc, k) => acc + m.get(k).estimatedTokens)
+
+  pure def countFastLane(m: int -> Lease): int =
+    m.keys().filter(k => m.get(k).isFastLane).size()
+
+  pure def countBackground(m: int -> Lease): int =
+    m.keys().filter(k => m.get(k).isBackground).size()
+
+  pure def maxInt(a: int, b: int): int = if (a >= b) a else b
+
+  // Mirrors BasaltAdmissionGate._can_admit_locked(entry) in src/llama_gate/gate.py
   def canAdmit(idx: int): bool = all {
     idx >= 0,
     idx < waitingQueue.length(),
-    if (waitingQueue[idx].isDeep) all {
-      idx == 0,
-      activeDeep == 0,
-      activeSmall == 0,
-    } else all {
-      activeDeep == 0,
-      activeSmall < maxParallelSmall,
-      not(hasDeepAhead(waitingQueue, idx)),
+    val entry = waitingQueue[idx]
+    if (inFlight.keys().size() == 0) {
+      // Idle bypass: admit unconditionally when gate is completely idle.
+      true
+    } else {
+      val effectiveConcurrency =
+        if (peerBusy) maxInt(1, currentConcurrency / 2) else currentConcurrency
+      all {
+        not(peerBusy and entry.isBackground),
+        inFlight.keys().size() < effectiveConcurrency,
+        inFlightTokens + entry.estimatedTokens <= TOKEN_BUDGET,
+        not(entry.isBackground and backgroundInFlight >= MAX_BACKGROUND),
+        not(entry.isBackground and hasInteractiveWaiting(waitingQueue)),
+      }
     }
   }
+
+  def canReclaimStale(reqId: int): bool =
+    inFlight.keys().contains(reqId) and (clock - inFlight.get(reqId).leasedAt > WATCHDOG_TTL)
 
   // --- State transitions ---
 
   action init = all {
-    maxParallelSmall' = 2,
-    activeSmall' = 0,
-    activeDeep' = 0,
+    currentConcurrency' = MIN_CONCURRENCY,
+    inFlightTokens' = 0,
+    backgroundInFlight' = 0,
+    peerBusy' = false,
     waitingQueue' = List(),
     inFlight' = Map(),
     clock' = 0,
-    admittedLog' = List(),
   }
 
-  action enqueue(reqId: int, isDeep: bool): bool = all {
+  // Mirrors the fast-lane path in BasaltAdmissionGate.acquire():
+  // bypasses token_budget, max_background, peer_busy, and queue ordering.
+  action fastLaneAcquire(reqId: int, estimatedTokens: int, isBackground: bool): bool = all {
     IDS.contains(reqId),
     not(queueIds(waitingQueue).contains(reqId)),
     not(inFlight.keys().contains(reqId)),
-    waitingQueue' = waitingQueue.append({ id: reqId, isDeep: isDeep, enqueuedAt: clock }),
-    maxParallelSmall' = maxParallelSmall,
-    activeSmall' = activeSmall,
-    activeDeep' = activeDeep,
+    estimatedTokens < FAST_LANE_MAX_TOKENS,
+    countFastLane(inFlight) < FAST_LANE_MAX_CONCURRENCY,
+    inFlight' = inFlight.put(reqId, {
+      estimatedTokens: estimatedTokens,
+      leasedAt: clock,
+      isBackground: isBackground,
+      isFastLane: true,
+    }),
+    inFlightTokens' = inFlightTokens + estimatedTokens,
+    backgroundInFlight' = if (isBackground) backgroundInFlight + 1 else backgroundInFlight,
+    currentConcurrency' = currentConcurrency,
+    peerBusy' = peerBusy,
+    waitingQueue' = waitingQueue,
+    clock' = clock,
+  }
+
+  action enqueue(reqId: int, estimatedTokens: int, isBackground: bool): bool = all {
+    IDS.contains(reqId),
+    not(queueIds(waitingQueue).contains(reqId)),
+    not(inFlight.keys().contains(reqId)),
+    waitingQueue' = waitingQueue.append({
+      id: reqId,
+      estimatedTokens: estimatedTokens,
+      enqueuedAt: clock,
+      isBackground: isBackground,
+    }),
+    currentConcurrency' = currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    peerBusy' = peerBusy,
     inFlight' = inFlight,
     clock' = clock,
-    admittedLog' = admittedLog,
   }
 
   action admit(idx: int): bool = all {
     canAdmit(idx),
     val entry = waitingQueue[idx]
-    val skipped = not(entry.isDeep) and hasDeepAhead(waitingQueue, idx)
     all {
       waitingQueue' = removeAt(waitingQueue, idx),
-      activeDeep' = if (entry.isDeep) activeDeep + 1 else activeDeep,
-      activeSmall' = if (entry.isDeep) activeSmall else activeSmall + 1,
-      inFlight' = inFlight.put(entry.id, { isDeep: entry.isDeep, leasedAt: clock }),
-      admittedLog' = admittedLog.append({ id: entry.id, isDeep: entry.isDeep, skippedDeep: skipped }),
-      maxParallelSmall' = maxParallelSmall,
+      inFlight' = inFlight.put(entry.id, {
+        estimatedTokens: entry.estimatedTokens,
+        leasedAt: clock,
+        isBackground: entry.isBackground,
+        isFastLane: false,
+      }),
+      inFlightTokens' = inFlightTokens + entry.estimatedTokens,
+      backgroundInFlight' = if (entry.isBackground) backgroundInFlight + 1 else backgroundInFlight,
+      currentConcurrency' = currentConcurrency,
+      peerBusy' = peerBusy,
       clock' = clock,
     }
   }
@@ -107,12 +170,14 @@ module admission_gate {
     val lease = inFlight.get(reqId)
     all {
       inFlight' = mapRemove(inFlight, reqId),
-      activeDeep' = if (lease.isDeep and activeDeep > 0) activeDeep - 1 else activeDeep,
-      activeSmall' = if (not(lease.isDeep) and activeSmall > 0) activeSmall - 1 else activeSmall,
-      maxParallelSmall' = maxParallelSmall,
+      inFlightTokens' = inFlightTokens - lease.estimatedTokens,
+      backgroundInFlight' =
+        if (lease.isBackground and backgroundInFlight > 0) backgroundInFlight - 1
+        else backgroundInFlight,
+      currentConcurrency' = currentConcurrency,
+      peerBusy' = peerBusy,
       waitingQueue' = waitingQueue,
       clock' = clock,
-      admittedLog' = admittedLog,
     }
   }
 
@@ -120,12 +185,12 @@ module admission_gate {
     idx >= 0,
     idx < waitingQueue.length(),
     waitingQueue' = removeAt(waitingQueue, idx),
-    maxParallelSmall' = maxParallelSmall,
-    activeSmall' = activeSmall,
-    activeDeep' = activeDeep,
+    currentConcurrency' = currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    peerBusy' = peerBusy,
     inFlight' = inFlight,
     clock' = clock,
-    admittedLog' = admittedLog,
   }
 
   action timeoutQueued(idx: int): bool = all {
@@ -133,50 +198,62 @@ module admission_gate {
     idx < waitingQueue.length(),
     clock - waitingQueue[idx].enqueuedAt >= QUEUE_TIMEOUT,
     waitingQueue' = removeAt(waitingQueue, idx),
-    maxParallelSmall' = maxParallelSmall,
-    activeSmall' = activeSmall,
-    activeDeep' = activeDeep,
+    currentConcurrency' = currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    peerBusy' = peerBusy,
     inFlight' = inFlight,
     clock' = clock,
-    admittedLog' = admittedLog,
   }
-
-  def canReclaimStale(reqId: int): bool =
-    inFlight.keys().contains(reqId) and (clock - inFlight.get(reqId).leasedAt > WATCHDOG_TTL)
 
   action reclaimStale(reqId: int): bool = all {
     canReclaimStale(reqId),
     val lease = inFlight.get(reqId)
     all {
       inFlight' = mapRemove(inFlight, reqId),
-      activeDeep' = if (lease.isDeep and activeDeep > 0) activeDeep - 1 else activeDeep,
-      activeSmall' = if (not(lease.isDeep) and activeSmall > 0) activeSmall - 1 else activeSmall,
-      maxParallelSmall' = maxParallelSmall,
+      inFlightTokens' = inFlightTokens - lease.estimatedTokens,
+      backgroundInFlight' =
+        if (lease.isBackground and backgroundInFlight > 0) backgroundInFlight - 1
+        else backgroundInFlight,
+      currentConcurrency' = currentConcurrency,
+      peerBusy' = peerBusy,
       waitingQueue' = waitingQueue,
       clock' = clock,
-      admittedLog' = admittedLog,
     }
   }
 
-  action discoverTopology(newSlots: int): bool = all {
-    newSlots >= 1,
-    maxParallelSmall' = newSlots,
-    activeSmall' = activeSmall,
-    activeDeep' = activeDeep,
+  // Mirrors BasaltAdmissionGate._update_concurrency(itl)
+  action aimdUpdate(itlViolation: bool): bool = all {
+    currentConcurrency' =
+      if (itlViolation) maxInt(MIN_CONCURRENCY, currentConcurrency - 1)
+      else if (currentConcurrency < MAX_CONCURRENCY) currentConcurrency + 1
+      else currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    peerBusy' = peerBusy,
     waitingQueue' = waitingQueue,
     inFlight' = inFlight,
     clock' = clock,
-    admittedLog' = admittedLog,
+  }
+
+  action setPeerBusy(busy: bool): bool = all {
+    peerBusy' = busy,
+    currentConcurrency' = currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    waitingQueue' = waitingQueue,
+    inFlight' = inFlight,
+    clock' = clock,
   }
 
   action tick: bool = all {
     clock' = clock + 1,
-    maxParallelSmall' = maxParallelSmall,
-    activeSmall' = activeSmall,
-    activeDeep' = activeDeep,
+    currentConcurrency' = currentConcurrency,
+    inFlightTokens' = inFlightTokens,
+    backgroundInFlight' = backgroundInFlight,
+    peerBusy' = peerBusy,
     waitingQueue' = waitingQueue,
     inFlight' = inFlight,
-    admittedLog' = admittedLog,
   }
 
   action step = {
@@ -185,8 +262,15 @@ module admission_gate {
       all {
         freeIds.size() > 0,
         nondet reqId = freeIds.oneOf()
-        nondet isDeep = Set(false, true).oneOf()
-        enqueue(reqId, isDeep),
+        nondet isBg = Set(false, true).oneOf()
+        fastLaneAcquire(reqId, 4, isBg),
+      },
+      all {
+        freeIds.size() > 0,
+        nondet reqId = freeIds.oneOf()
+        nondet tokens = TOKEN_SIZES.oneOf()
+        nondet isBg = Set(false, true).oneOf()
+        enqueue(reqId, tokens, isBg),
       },
       all {
         waitingQueue.length() > 0,
@@ -214,105 +298,115 @@ module admission_gate {
         reclaimStale(reqId),
       },
       {
-        nondet slots = Set(1, 2, 3, 4).oneOf()
-        discoverTopology(slots)
+        nondet violation = Set(false, true).oneOf()
+        aimdUpdate(violation)
+      },
+      {
+        nondet busy = Set(false, true).oneOf()
+        setPeerBusy(busy)
       },
       tick,
     }
   }
 
-  // --- Safety invariants ---
-
-  // LG-ADM-02: Deep turns run alone; never overlap with small turns or other deep turns.
-  val mutualExclusionInv: bool = all {
-    activeDeep <= 1,
-    not(activeDeep > 0 and activeSmall > 0),
-  }
+  // --- Core structural & accounting safety invariants (checked in CI) ---
 
   val nonNegativeCountersInv: bool = all {
-    activeSmall >= 0,
-    activeDeep >= 0,
+    inFlightTokens >= 0,
+    backgroundInFlight >= 0,
   }
 
-  // Counters match active leases tracked in inFlight.
-  val leaseConservationInv: bool = all {
-    activeDeep == inFlight.keys().filter(k => inFlight.get(k).isDeep).size(),
-    activeSmall == inFlight.keys().filter(k => not(inFlight.get(k).isDeep)).size(),
+  val tokenConservationInv: bool =
+    inFlightTokens == sumLeaseTokens(inFlight)
+
+  val backgroundConservationInv: bool =
+    backgroundInFlight == countBackground(inFlight)
+
+  val aimdBoundsInv: bool = all {
+    currentConcurrency >= MIN_CONCURRENCY,
+    currentConcurrency <= MAX_CONCURRENCY,
   }
 
-  // Queue entries have distinct IDs and never collide with inFlight leases.
+  val fastLaneCapInv: bool =
+    countFastLane(inFlight) <= FAST_LANE_MAX_CONCURRENCY
+
   val queueDisjointnessInv: bool = all {
     queueIds(waitingQueue).size() == waitingQueue.length(),
     queueIds(waitingQueue).intersect(inFlight.keys()).size() == 0,
   }
 
-  // LG-ADM-03: No small turn ever skips ahead of an older queued deep turn.
-  val noStarvationBypassInv: bool =
-    admittedLog.indices().forall(i => not(admittedLog[i].skippedDeep))
-
-  // Deadlock freedom at idle: whenever all slots are free and queue is non-empty, head can run.
+  // Idle deadlock freedom: when completely idle, any queued head request can run.
   val progressEnabledInv: bool =
-    (activeDeep == 0 and activeSmall == 0 and waitingQueue.length() > 0) implies canAdmit(0)
+    (inFlight.keys().size() == 0 and waitingQueue.length() > 0) implies canAdmit(0)
 
   val safetyInv: bool = all {
-    mutualExclusionInv,
     nonNegativeCountersInv,
-    leaseConservationInv,
+    tokenConservationInv,
+    backgroundConservationInv,
+    aimdBoundsInv,
+    fastLaneCapInv,
     queueDisjointnessInv,
-    noStarvationBypassInv,
     progressEnabledInv,
   }
 
+  // --- Strict policy invariant (NOT currently enforced by fast-lane bypass) ---
+  // Run manually with: quint run spec/admission_gate.qnt --invariant=strictBackgroundCapInv
+  val strictBackgroundCapInv: bool =
+    backgroundInFlight <= MAX_BACKGROUND
+
   // --- Executable scenario tests (quint test) ---
 
-  run smallConcurrencyTest = {
+  run idleBypassOversizedTest = {
     init
-      .then(enqueue(1, false))
+      .then(enqueue(1, 180, false))
+      .expect(canAdmit(0))
       .then(admit(0))
-      .then(enqueue(2, false))
-      .then(admit(0))
-      .expect(activeSmall == 2 and activeDeep == 0)
-      .then(enqueue(3, false))
+      .expect(inFlightTokens == 180 and safetyInv)
+      .then(enqueue(2, 20, false))
       .expect(not(canAdmit(0)))
       .then(release(1))
       .then(admit(0))
-      .expect(activeSmall == 2 and safetyInv)
+      .expect(inFlightTokens == 20 and safetyInv)
   }
 
-  run deepIsolationAndAntiStarvationTest = {
+  run tokenBudgetAndAimdTest = {
     init
-      .then(enqueue(1, false))
+      .then(aimdUpdate(false))
+      .expect(currentConcurrency == 2)
+      .then(enqueue(1, 80, false))
       .then(admit(0))
-      .then(enqueue(2, true))
-      .then(enqueue(3, false))
-      .expect(not(canAdmit(0)) and not(canAdmit(1)))
-      .then(release(1))
-      .expect(not(canAdmit(1)))
+      .then(enqueue(2, 80, false))
       .then(admit(0))
-      .expect(activeDeep == 1 and activeSmall == 0)
+      .expect(inFlightTokens == 160 and inFlight.keys().size() == 2)
+      .then(enqueue(3, 20, false))
       .expect(not(canAdmit(0)))
-      .then(release(2))
-      .then(admit(0))
-      .expect(activeSmall == 1 and activeDeep == 0 and safetyInv)
+      .then(aimdUpdate(true))
+      .expect(currentConcurrency == 1 and safetyInv)
   }
 
-  run cancelDeepUnblocksSmallTest = {
+  run peerBusyBlocksBackgroundAndHalvesConcurrencyTest = {
     init
-      .then(enqueue(1, false))
+      .then(aimdUpdate(false))
+      .then(aimdUpdate(false))
+      .then(aimdUpdate(false))
+      .expect(currentConcurrency == 4)
+      .then(setPeerBusy(true))
+      .then(enqueue(1, 20, false))
       .then(admit(0))
-      .then(enqueue(2, true))
-      .then(enqueue(3, false))
-      .expect(not(canAdmit(1)))
-      .then(cancelQueued(0))
-      .then(admit(0))
-      .expect(activeSmall == 2 and safetyInv)
+      .then(enqueue(2, 20, true))
+      .expect(not(canAdmit(0)))
+      .then(enqueue(3, 20, false))
+      .then(admit(1))
+      .expect(inFlight.keys().size() == 2)
+      .then(enqueue(4, 20, false))
+      .expect(not(canAdmit(1)) and safetyInv)
   }
 
-  run watchdogReclaimTest = {
+  run watchdogReclaimReleasesTokensTest = {
     init
-      .then(enqueue(1, true))
+      .then(enqueue(1, 80, true))
       .then(admit(0))
-      .expect(activeDeep == 1)
+      .expect(inFlightTokens == 80 and backgroundInFlight == 1)
       .then(tick)
       .then(tick)
       .then(tick)
@@ -321,27 +415,16 @@ module admission_gate {
       .expect(not(canReclaimStale(1)))
       .then(tick)
       .then(reclaimStale(1))
-      .expect(activeDeep == 0 and inFlight.keys().size() == 0 and safetyInv)
+      .expect(inFlightTokens == 0 and backgroundInFlight == 0 and safetyInv)
   }
 
-  run topologyShrinkNonPreemptionTest = {
+  run fastLaneRespectsConcurrencyCeilingTest = {
     init
-      .then(discoverTopology(4))
-      .then(enqueue(1, false))
-      .then(admit(0))
-      .then(enqueue(2, false))
-      .then(admit(0))
-      .then(enqueue(3, false))
-      .then(admit(0))
-      .expect(activeSmall == 3)
-      .then(discoverTopology(2))
-      .expect(activeSmall == 3 and maxParallelSmall == 2 and safetyInv)
-      .then(enqueue(4, false))
-      .expect(not(canAdmit(0)))
+      .then(fastLaneAcquire(1, 4, false))
+      .then(fastLaneAcquire(2, 4, false))
+      .expect(countFastLane(inFlight) == 2 and inFlightTokens == 8 and safetyInv)
       .then(release(1))
-      .expect(not(canAdmit(0)))
-      .then(release(2))
-      .then(admit(0))
-      .expect(activeSmall == 2 and safetyInv)
+      .then(fastLaneAcquire(3, 4, false))
+      .expect(countFastLane(inFlight) == 2 and safetyInv)
   }
 }
